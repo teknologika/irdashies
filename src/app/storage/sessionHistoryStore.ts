@@ -14,7 +14,7 @@ interface SessionHistoryOptions<T> {
   debounceMs: number;
   sanitize(value: unknown): T[] | null;
   sameSession(a: T, b: T): boolean;
-  reconcileLive?(archive: T, live: T): T;
+  reconcileLive?(archive: T, live: T, mode: 'rebuild' | 'live'): T;
 }
 
 export function createSessionHistoryStore<T>({
@@ -115,31 +115,27 @@ export function createSessionHistoryStore<T>({
     return rows;
   }
 
-  // Keep the committed baseline until the queued write succeeds. Failed
-  // reconciliation restores that baseline so later saves can still flush.
+  // A recorder can have loaded before the scan. Keep one bounded baseline
+  // for subsequent partial saves, joining only at the debounced write.
   let reconcilePending: (() => T[]) | undefined;
-  function queueReconciliation(
+  function trackRebuild(
     archive: T[],
     before: T[],
-    combine: (saved: T, live: T) => T
+    combine: NonNullable<SessionHistoryOptions<T>['reconcileLive']>
   ): void {
     let baseline = archive;
     let seen = before;
     reconcilePending = (): T[] => {
-      if (records === seen) return baseline;
-      try {
-        const combined = combineLive(baseline, seen, combine);
+      if (records !== seen) {
+        const combined = combineLive(baseline, seen, (saved, live): T =>
+          combine(saved, live, 'live')
+        );
         records = validateRebuild(combined);
         baseline = combined;
-      } catch (error) {
-        records = validateRebuild(baseline);
-        throw error;
-      } finally {
         seen = records;
       }
       return baseline;
     };
-    reconcilePending();
   }
 
   const writer = createDebouncedWrite(
@@ -149,12 +145,10 @@ export function createSessionHistoryStore<T>({
         throw new Error('Existing session history could not be read');
       await fsp.mkdir(path.dirname(filePath), { recursive: true });
       const disk = reconcilePending?.() ?? records;
-      const writing = records;
       await writeFileAtomically(
         filePath,
         JSON.stringify({ version, sessions: disk })
       );
-      if (records === writing) reconcilePending = undefined;
     },
     (error) =>
       logger.warn(
@@ -193,12 +187,26 @@ export function createSessionHistoryStore<T>({
           await writeFileAtomically(filePath, payload);
           if (!writer.isDirty()) {
             records = validated;
+            if (reconcileLive !== undefined)
+              trackRebuild(next, records, reconcileLive);
             return;
           }
           // A partial live session needs the whole committed row, including
           // visits the scan never saw. Never trim another session to fit.
           if (reconcileLive !== undefined) {
-            queueReconciliation(next, before, reconcileLive);
+            try {
+              const combined = combineLive(next, before, (saved, live): T =>
+                reconcileLive(saved, live, 'rebuild')
+              );
+              records = validateRebuild(combined);
+              trackRebuild(combined, records, reconcileLive);
+            } catch (error) {
+              // Only the scan is expendable. Restore omitted original visits
+              // alongside the queued live corrections before resuming writes.
+              trackRebuild(before, before, reconcileLive);
+              reconcilePending?.();
+              throw error;
+            }
             return;
           }
           const combined = combineLive(

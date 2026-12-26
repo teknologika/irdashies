@@ -193,7 +193,8 @@ function sameVisit(a: PitStopRecord, b: PitStopRecord): boolean {
 
 function reconcileLive(
   archive: StoredRecord,
-  live: StoredRecord
+  live: StoredRecord,
+  mode: 'rebuild' | 'live'
 ): StoredRecord {
   const stops = [...archive.stops];
   let id = stops.reduce((max, item) => Math.max(max, item.id), 0);
@@ -211,7 +212,7 @@ function reconcileLive(
         completionUnknown: visit.completionUnknown,
       };
     } else {
-      if (stops.length >= PIT_STOP_CAPACITY)
+      if (mode === 'rebuild' && stops.length >= PIT_STOP_CAPACITY)
         throw new Error('Pit history full');
       stops.push({ ...visit, id: ++id });
     }
@@ -220,7 +221,8 @@ function reconcileLive(
   return {
     ...archive,
     ...live,
-    stops,
+    // Only a real live save can age out the oldest visits.
+    stops: mode === 'live' ? stops.slice(-PIT_STOP_CAPACITY) : stops,
     tyres:
       live.tyres === undefined
         ? archive.tyres

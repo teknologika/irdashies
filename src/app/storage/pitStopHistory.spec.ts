@@ -419,7 +419,7 @@ it('allows live retention to advance while a rebuild adds no evictions', async (
     expect(reopened.get(session(i))?.stops).toEqual([stop()]);
 });
 
-it('keeps the committed visits and allows later writes after a capacity conflict', async (): Promise<void> => {
+it('keeps recorded and live visits ahead of a scan at capacity', async (): Promise<void> => {
   const { PIT_STOP_CAPACITY } = await import('@irdashies/types');
   const atomic = await import('./atomicFile');
   const write = atomic.writeFileAtomically;
@@ -451,5 +451,30 @@ it('keeps the committed visits and allows later writes after a capacity conflict
   expect(reopened.get(other)?.stops).toEqual([stop()]);
   const saved = reopened.get(key)?.stops;
   expect(saved?.filter((visit) => visit.carIdx === 3)).toEqual(visits);
-  expect(saved).toContainEqual({ ...added, id: PIT_STOP_CAPACITY });
+  expect(saved).toContainEqual(stop({ carIdx: 7, id: PIT_STOP_CAPACITY }));
+  expect(saved?.some((visit) => visit.carIdx === 8)).toBe(false);
+  // A later real stop can advance normal live retention after the rejection.
+  const latest = stop({ carIdx: 9, entryTime: 500000, exitTime: 500060 });
+  store.save(key, { stops: [latest] });
+  await store.flush();
+  const final = createPitStopHistoryStore(file);
+  await final.load();
+  expect(final.get(key)?.stops.at(-1)?.carIdx).toBe(9);
+  expect(final.get(key)?.stops).toHaveLength(PIT_STOP_CAPACITY);
+});
+
+it('keeps rebuilt stops when a partial recorder saves after a completed scan', async (): Promise<void> => {
+  const store = createPitStopHistoryStore(file);
+  const first = stop();
+  const missing = stop({ entryTime: 1200, exitTime: 1250 });
+  store.save(key, { stops: [first] });
+  await store.merge(key, [missing]);
+  for (const name of ['one', 'two']) {
+    const updated = { ...first, driverNameIn: name };
+    store.save(key, { stops: [updated] });
+    await store.flush();
+    const reopened = createPitStopHistoryStore(file);
+    await reopened.load();
+    expect(reopened.get(key)?.stops).toEqual([updated, { ...missing, id: 2 }]);
+  }
 });
