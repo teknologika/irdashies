@@ -159,7 +159,10 @@ import { ChannelBus, setupChannelBridge } from './app/bridge/channelBridge';
 import { connectSessionLifecycleChannel } from './app/bridge/sessionLifecycleChannel';
 import { setupRendererDataSubscriptions } from './app/bridge/rendererDataSubscriptions';
 import { PerfHeapProfiler } from './app/perfHeapProfiler';
-import { createBeforeQuitHandler } from './app/shutdownCoordinator';
+import {
+  createBeforeQuitHandler,
+  flushReplayArchives,
+} from './app/shutdownCoordinator';
 import { monitorDevParent } from './app/devParentMonitor';
 import { flushWindowMovementSaves } from './app/trackWindowMovement';
 
@@ -830,6 +833,7 @@ const handleBeforeQuit = createBeforeQuitHandler({
     // drains below rather than holding them up.
     disposeLeagueBridge?.();
     channelBus.dispose();
+    const rebuild = replayRebuildRuntime?.flushOnShutdown();
     // Storage writes are debounced, so drain all pending queues within the
     // coordinator deadline before the process exits.
     await Promise.all([
@@ -840,8 +844,13 @@ const handleBeforeQuit = createBeforeQuitHandler({
       personalBestDatabase?.flush(),
       flushDriverTagSettings(),
       drainLeagueSaves().then(flushLeagueSettings),
-      replayRebuildRuntime?.flushOnShutdown().then(flushIncidentsOnShutdown),
-      flushLapHistoryOnShutdown(),
+      // Lap and pit merges pause their debounced writer and await in-flight
+      // writes before replacing an archive. Each flush rechecks pending work.
+      flushReplayArchives(
+        rebuild,
+        [flushLapHistoryOnShutdown, flushPitStopHistoryOnShutdown],
+        flushIncidentsOnShutdown
+      ),
       knownLocalUserIds.flush(),
       flushRadarPoleSideOverrides(),
       releaseNotes?.flush(),
@@ -849,7 +858,6 @@ const handleBeforeQuit = createBeforeQuitHandler({
       language?.flush(),
       racePlan?.flush(),
       flushRacePlanHistoryOnShutdown(),
-      flushPitStopHistoryOnShutdown(),
       flushGarage61SearchSessionOnShutdown(),
       flushStorageWritesOnShutdown(),
       flushSettingsWindowBoundsOnShutdown(),

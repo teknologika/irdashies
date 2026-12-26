@@ -1,5 +1,9 @@
+import { createDebouncedWrite } from './storage/debouncedAtomicWriter';
 import { describe, expect, it, vi } from 'vitest';
-import { createBeforeQuitHandler } from './shutdownCoordinator';
+import {
+  createBeforeQuitHandler,
+  flushReplayArchives,
+} from './shutdownCoordinator';
 
 const flushPromises = () => new Promise((resolve) => setTimeout(resolve, 0));
 
@@ -90,4 +94,72 @@ describe('createBeforeQuitHandler', () => {
     expect(harness.quit).toHaveBeenCalledOnce();
     vi.useRealTimers();
   });
+});
+
+it('drains pending saves immediately and late saves after a failed merge', async () => {
+  const merge = Promise.withResolvers<undefined>();
+  const drains = [vi.fn(), vi.fn()];
+  const incidents = vi.fn();
+  const shutdown = flushReplayArchives(merge.promise, drains, incidents);
+  await flushPromises();
+  for (const drain of drains) expect(drain).toHaveBeenCalledOnce();
+  expect(incidents).not.toHaveBeenCalled();
+  merge.reject(new Error('merge failed'));
+  await expect(shutdown).rejects.toThrow('merge failed');
+  expect(incidents).toHaveBeenCalledOnce();
+  for (const drain of drains) expect(drain).toHaveBeenCalledTimes(2);
+});
+
+it.each(['during', 'after'])(
+  'persists a save queued %s the initial shutdown flush',
+  async (when) => {
+    const merge = Promise.withResolvers<undefined>();
+    const first = Promise.withResolvers<undefined>();
+    const save = vi
+      .fn()
+      .mockReturnValueOnce(first.promise)
+      .mockResolvedValue(undefined);
+    const writer = createDebouncedWrite(1000, save, vi.fn());
+    writer.schedule();
+    const shutdown = flushReplayArchives(
+      merge.promise,
+      [writer.flush],
+      vi.fn()
+    );
+    if (when === 'after') {
+      first.resolve(undefined);
+      await flushPromises();
+    }
+    expect(save).toHaveBeenCalledOnce();
+    writer.schedule();
+    expect(writer.isDirty()).toBe(true);
+    if (when === 'during') first.resolve(undefined);
+    merge.resolve(undefined);
+    await shutdown;
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(writer.isDirty()).toBe(false);
+  }
+);
+
+it('defers a paused archive write until the merge resumes its writer', async () => {
+  const save = vi.fn().mockResolvedValue(undefined);
+  const writer = createDebouncedWrite(1000, save, vi.fn());
+  await writer.pause();
+  writer.schedule();
+  const merge = Promise.withResolvers<undefined>();
+  const incidents = Promise.withResolvers<undefined>();
+  const shutdown = flushReplayArchives(
+    merge.promise,
+    [writer.flush],
+    () => incidents.promise
+  );
+  await flushPromises();
+  expect(save).not.toHaveBeenCalled();
+  expect(writer.isDirty()).toBe(true);
+  writer.resume();
+  merge.resolve(undefined);
+  await flushPromises();
+  expect(save).toHaveBeenCalledOnce();
+  incidents.resolve(undefined);
+  await shutdown;
 });

@@ -50,3 +50,27 @@ export function createBeforeQuitHandler({
       });
   };
 }
+
+// Start existing saves immediately so a stalled rebuild cannot consume the
+// quit deadline. A merge may queue more saves, so drain again once it settles.
+// Explicit flushes use createDebouncedWrite.write, which skips paused writers
+// and clears dirty before starting I/O. A save scheduled
+// during that write stays dirty for the next flush, even after it succeeds.
+export async function flushReplayArchives(
+  rebuild: Promise<void> | undefined,
+  drains: (() => Promise<void>)[],
+  flushIncidents: () => Promise<void>
+): Promise<void> {
+  // Each writer waits only for its own first pass and the rebuild. Slow
+  // incident I/O must not delay a pending lap or pit save past the deadline.
+  const results = await Promise.allSettled([
+    Promise.resolve(rebuild).finally(flushIncidents),
+    ...drains.map(async (drain) => {
+      const [initial] = await Promise.allSettled([drain(), rebuild]);
+      if (rebuild) await drain();
+      if (initial.status === 'rejected') throw initial.reason;
+    }),
+  ]);
+  const failure = results.find((result) => result.status === 'rejected');
+  if (failure) throw failure.reason;
+}
