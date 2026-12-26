@@ -25,6 +25,7 @@ import type {
 
 /** Frame number jump (absolute delta) that signals a scrub. */
 const FRAME_JUMP_TOLERANCE = 150;
+const SEEK_TIMEOUT_MS = 5000;
 /** Minimum wall-clock interval between channel publishes (ms). */
 const PUBLISH_INTERVAL_MS = 500;
 const INCIDENT_CHECKPOINT_INTERVAL_MS = 1000;
@@ -66,6 +67,7 @@ export class ReplayRebuildRuntime {
     sessionNum: number;
     sessionTime: number;
     fromFrame: number | null;
+    timer: ReturnType<typeof setTimeout>;
   } | null = null;
   private observedSpeed = 1;
   private observedSlow = false;
@@ -195,17 +197,27 @@ export class ReplayRebuildRuntime {
         sessionTime: targetTime,
         fromFrame,
       } = this.pendingSeek;
+      // A clip can begin well into a session, including when already parked
+      // at its first frame. Only an explicit SDK frame zero proves that start.
       const arrived =
+        frame.ReplayFrameNum?.value?.[0] === 0 ||
         Math.abs(sessionTime - targetTime) <= 5 ||
         (fromFrame !== null &&
           Math.abs(replayFrame - fromFrame) > FRAME_JUMP_TOLERANCE);
+      // The SDK can repeat the paused final frame before applying the search.
+      // Even a short session can put that stale sample within the time tolerance.
+      const repeatedEnd =
+        atTapeEnd && replayFrame === fromFrame && replayFrame > 0;
+      // A small advance into the last frame can precede the search too,
+      // even if that frame belongs to another selected phase.
+      if (repeatedEnd || !arrived) return;
       if (sessionNum !== targetSession) {
         // Clips can start in a later phase than SessionInfo lists.
         const idx = st.sessionNums.indexOf(
           sessionNum,
           st.currentSessionIdx + 1
         );
-        if (idx >= 0 && (arrived || atTapeEnd)) {
+        if (idx >= 0) {
           st.sessionNums.splice(
             st.currentSessionIdx,
             idx - st.currentSessionIdx
@@ -214,8 +226,8 @@ export class ReplayRebuildRuntime {
           if (atTapeEnd) this.interrupt('missingSession');
           return;
         }
-      } else if (!arrived && !atTapeEnd) return;
-      this.pendingSeek = null;
+      }
+      this.clearPendingSeek();
       this.lastReplayFrame = null;
     }
 
@@ -412,6 +424,11 @@ export class ReplayRebuildRuntime {
           sessionNum,
           sessionTime: 0,
           fromFrame: this.observedReplayFrame,
+          // A missing phase can leave the SDK parked with no further frames.
+          timer: setTimeout(
+            () => this.interrupt('missingSession'),
+            SEEK_TIMEOUT_MS
+          ),
         };
         bridge.triggerReplaySessionSearch(sessionNum, 0);
       }
@@ -657,7 +674,6 @@ export class ReplayRebuildRuntime {
     this.sweepLapProc = null;
     this.sweepPitProc = null;
     this.sweepIncidentProc = null;
-    this.pendingSeek = null;
     this.state = {
       kind: 'interrupted',
       sessionNums,
@@ -677,13 +693,18 @@ export class ReplayRebuildRuntime {
     this.sweepLapProc = null;
     this.sweepPitProc = null;
     this.sweepIncidentProc = null;
-    this.pendingSeek = null;
     this.state = { kind: 'idle' };
     this.publish();
     this.restoreReplay();
   }
 
+  private clearPendingSeek(): void {
+    if (this.pendingSeek) clearTimeout(this.pendingSeek.timer);
+    this.pendingSeek = null;
+  }
+
   private restoreReplay(): void {
+    this.clearPendingSeek();
     const saved = this.bookmark;
     this.bookmark = undefined;
     const bridge = this.getSourceBridge();

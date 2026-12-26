@@ -720,3 +720,108 @@ it('uses configured pit thresholds and merges a visit once across threshold chan
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+it.each([
+  [0, 3],
+  [1, 3],
+  [0, 30],
+  [1, 30],
+])(
+  'ignores the paused last frame of session %i at %i seconds until the seek lands',
+  async (num, time) => {
+    const { runtime, complete } = scanHarness();
+    const last = frame(200, time, false, SessionState.Racing, num);
+    last.ReplayPlaySpeed.value[0] = 0;
+    runtime.onFrame(last);
+    await runtime.start([0, 1]);
+    runtime.onFrame(last);
+    expect(runtime.getSnapshot().status).toMatchObject({
+      kind: 'sweeping',
+      sessionNum: 0,
+      canFinishScan: false,
+    });
+    expect(complete).not.toHaveBeenCalled();
+    runtime.onFrame(frame(0, 0));
+    expect(runtime.getSnapshot().status).toMatchObject({ canFinishScan: true });
+    await runtime.cancel();
+  }
+);
+
+it.each([0, 1, 2])(
+  'waits through a short jump to the end in session %i',
+  async (num) => {
+    const { runtime, complete } = scanHarness();
+    runtime.onFrame(frame(190, 29));
+    await runtime.start([0, 1]);
+    runtime.onFrame(frame(200, 30, false, SessionState.Racing, num));
+    expect(runtime.getSnapshot().status).toMatchObject({
+      kind: 'sweeping',
+      canFinishScan: false,
+    });
+    runtime.onFrame(frame(0, 0));
+    expect(runtime.getSnapshot().status).toMatchObject({ canFinishScan: true });
+    await runtime.cancel();
+    expect(complete).not.toHaveBeenCalled();
+  }
+);
+
+it.each([
+  { parked: frame(200, 30, false, SessionState.Racing, 1), sessions: [0, 1] },
+  { parked: frame(10, 1), sessions: [1] },
+])(
+  'interrupts a stalled seek for $sessions without another SDK frame',
+  async ({ parked, sessions }) => {
+    vi.useFakeTimers();
+    try {
+      const { runtime, complete } = scanHarness();
+      runtime.onFrame(parked);
+      await runtime.start(sessions);
+      runtime.onFrame(parked);
+      expect(runtime.getSnapshot().status.kind).toBe('sweeping');
+      vi.advanceTimersByTime(5000);
+      expect(runtime.getSnapshot().status.kind).toBe('interrupted');
+      expect(complete).not.toHaveBeenCalled();
+      await runtime.resume();
+      runtime.onFrame(frame(0, 0, false, SessionState.Racing, sessions[0]));
+      vi.advanceTimersByTime(6000);
+      expect(runtime.getSnapshot().status).toMatchObject({
+        canFinishScan: true,
+      });
+      await runtime.cancel();
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+);
+
+it.each([
+  [0, 0],
+  [0, 1],
+  [90, 1],
+])(
+  'accepts a clipped start from frame %i in session %i',
+  async (fromFrame, num) => {
+    const { runtime, complete } = scanHarness();
+    const clip = (position: number) =>
+      frame(
+        position,
+        30 + position / 60,
+        false,
+        SessionState.Racing,
+        num,
+        TrackLocation.OnTrack,
+        100 - position
+      );
+    runtime.onFrame(clip(fromFrame));
+    await runtime.start([0, 1]);
+    runtime.onFrame(clip(0));
+    expect(runtime.getSnapshot().status).toMatchObject({
+      sessionNum: num,
+      canFinishScan: true,
+    });
+    runtime.onFrame(clip(100));
+    await runtime.flushOnShutdown();
+    expect(complete).toHaveBeenCalledOnce();
+    expect(complete.mock.calls[0][0].sessionNums).toEqual([num]);
+  }
+);
