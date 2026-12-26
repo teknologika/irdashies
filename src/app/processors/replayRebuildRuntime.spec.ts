@@ -870,3 +870,26 @@ it('waits for the seek when an early frame repeats before frame zero', async ():
   });
   await runtime.cancel();
 });
+
+it.each(['start', 'resume'] as const)(
+  'prevents a pending %s from taking over playback during shutdown',
+  async (command): Promise<void> => {
+    const { runtime, bridge } = scanHarness();
+    runtime.onFrame(frame(600, 10));
+    if (command === 'resume') {
+      await runtime.start([0]);
+      runtime.onFrame(frame(0, 0));
+      runtime.onFrame(frame(600, 10));
+      expect(runtime.getSnapshot().status.kind).toBe('interrupted');
+      bridge.triggerReplaySessionSearch.mockClear();
+      bridge.changeReplaySpeed.mockClear();
+    }
+    // Both commands yield to the checkpoint queue even when it is empty.
+    const pending = command === 'start' ? runtime.start([0]) : runtime.resume();
+    const shutdown = runtime.flushOnShutdown();
+    await Promise.all([pending, shutdown]);
+    expect(bridge.triggerReplaySessionSearch).not.toHaveBeenCalled();
+    expect(bridge.changeReplaySpeed).not.toHaveBeenCalled();
+    expect(runtime.getSnapshot().status.kind).toBe('idle');
+  }
+);

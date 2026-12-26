@@ -382,6 +382,9 @@ export class ReplayRebuildRuntime {
   }
 
   async flushOnShutdown(): Promise<void> {
+    // Start and resume check state identity after awaiting checkpoints. Invalidate
+    // them before restoring playback, but let an in-flight archive write finish.
+    if (this.state.kind !== 'writing') this.state = { kind: 'idle' };
     this.restoreReplay();
     await this.finishing;
     await this.savePendingIncidents();
