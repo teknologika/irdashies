@@ -880,3 +880,20 @@ it('keeps crossings sealed during a rebuild write and owns their dropped flags',
     spy.mockRestore();
   }
 });
+
+it('captures the session and crossings before the caller reuses a scan', async () => {
+  const { mergeLapHistory, loadLapHistory, __resetForTests } =
+    await import('./lapHistoryStorage');
+  const scan = makeSnapshot();
+  const crossing = { lap: 1, sessionTime: 90, classPosition: 2, flags: 1 };
+  append(scan, 0, crossing);
+  const pending = mergeLapHistory('123', scan, tmpDir);
+  scan.sessionNum = 1;
+  append(scan, 0, { ...crossing, lap: 2, sessionTime: 180 });
+  await pending;
+  __resetForTests();
+  const result = await loadLapHistory('123', tmpDir);
+  if (!result) throw new Error('Missing archive');
+  expect(result.sessions[0].sessionNum).toBe(0);
+  expect(readBack(result.sessions[0], 0)).toEqual([crossing]);
+});

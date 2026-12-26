@@ -616,7 +616,9 @@ export async function mergeLapHistory(
   )
     throw new Error('Invalid rebuild lap history');
   if (!hasCrossings(scan)) return;
+  // Capture the rings with their session key before waiting for archive I/O.
   const num = scan.sessionNum;
+  const snapshot = copySnapshot(scan);
   const file = getFilePath(sessionId, storageDir);
   await serializeRebuild(file, async () => {
     const entry = await ensureCache(file);
@@ -636,7 +638,7 @@ export async function mergeLapHistory(
         throw new Error('Lap history changed during rebuild');
       const priorSeal = entry.sealed.get(num);
       const saved = stored.sessions[num];
-      const merged = saved ? addCrossings(saved, scan) : copySnapshot(scan);
+      const merged = saved ? addCrossings(saved, snapshot) : snapshot;
       if (merged === saved) return;
       stored.sessions[num] = merged;
       if (Object.keys(stored.sessions).length > MAX_SESSIONS_PER_FILE)
