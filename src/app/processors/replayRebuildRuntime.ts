@@ -1,4 +1,5 @@
 import type {
+  ActiveSimulator,
   Incident,
   IncidentThresholds,
   LapHistorySnapshot,
@@ -94,6 +95,7 @@ export class ReplayRebuildRuntime {
 
   constructor(
     private readonly bus: ChannelBus,
+    private readonly getSimulator: () => ActiveSimulator | undefined,
     private readonly getSourceBridge: () => IrSdkSourceBridge | undefined,
     private readonly mergeIncidents: (
       subSessionId: string,
@@ -260,7 +262,14 @@ export class ReplayRebuildRuntime {
     this.maybePublish();
   }
 
+  private requireIRacing(): void {
+    // LMU exposes the same bridge methods but cannot seek or control playback.
+    if (this.getSimulator() !== 'iracing')
+      throw new Error('Replay rebuild requires iRacing');
+  }
+
   async start(sessionNums: number[]): Promise<void> {
+    this.requireIRacing();
     if (this.state.kind !== 'idle') {
       throw new Error('Rebuild already in progress');
     }
@@ -310,6 +319,7 @@ export class ReplayRebuildRuntime {
   }
 
   async resume(): Promise<void> {
+    this.requireIRacing();
     if (this.state.kind !== 'interrupted') return;
     const interrupted = this.state;
     await this.incidentSaveChain;

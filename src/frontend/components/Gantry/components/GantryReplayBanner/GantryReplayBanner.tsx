@@ -2,16 +2,20 @@ import { memo, useState } from 'react';
 import { FilmStrip, Info, Spinner, X } from '@phosphor-icons/react';
 import {
   useReplayContextSnapshot,
+  useActiveSimulator,
   useReplayRebuildSnapshot,
   useSessionList,
   trackStateSelectors,
   useTrackStateSelector,
 } from '@irdashies/context';
 
+import type { ActiveSimulator } from '@irdashies/types';
+
 export type GantryReplayBannerProvenance =
   'archived' | 'localNotArchived' | 'foreign' | 'reconstructed';
 
 interface GantryReplayBannerProps {
+  simulator: ActiveSimulator | null;
   provenance: GantryReplayBannerProvenance;
   onDismiss: () => void;
 }
@@ -26,19 +30,12 @@ const MESSAGES: Record<GantryReplayBannerProvenance, string> = {
     'Event log rebuilt from this replay. Incidents and lap history were reconstructed in a background scan.',
 };
 
-const REBUILD_PROVENANCES: GantryReplayBannerProvenance[] = [
-  'archived',
-  'localNotArchived',
-  'foreign',
-  'reconstructed',
-];
-
 export const GantryReplayBanner = memo(
-  ({ provenance, onDismiss }: GantryReplayBannerProps) => {
+  ({ simulator, provenance, onDismiss }: GantryReplayBannerProps) => {
     const [failureVersion, setFailureVersion] = useState<number | null>(null);
     const [startingVersion, setStartingVersion] = useState<number | null>(null);
     const Icon = provenance === 'archived' ? FilmStrip : Info;
-    const canRebuild = REBUILD_PROVENANCES.includes(provenance);
+    const canRebuild = simulator === 'iracing';
     const rebuildSnapshot = useReplayRebuildSnapshot();
     const sessions = useSessionList();
     const currentSessionNum = useTrackStateSelector(
@@ -57,7 +54,9 @@ export const GantryReplayBanner = memo(
           currentSessionNum >= 0
         ? [currentSessionNum]
         : [];
-    const rebuildStatus = rebuildSnapshot.status;
+    const rebuildStatus = canRebuild
+      ? rebuildSnapshot.status
+      : { kind: 'idle' as const };
     const isRunning =
       rebuildStatus.kind === 'sweeping' ||
       rebuildStatus.kind === 'preparing' ||
@@ -67,7 +66,7 @@ export const GantryReplayBanner = memo(
     const requestFailed =
       'Couldn’t update the event log. Check that the replay has a valid event ID and the archive is writable.';
     const message =
-      failureVersion === rebuildSnapshot.version
+      canRebuild && failureVersion === rebuildSnapshot.version
         ? requestFailed
         : retry
           ? 'Couldn’t save the event log. Retry to save the pending results.'
@@ -190,17 +189,21 @@ GantryReplayBanner.displayName = 'GantryReplayBanner';
  * the replay context changes, which happens when the next replay loads.
  */
 export const GantryReplayNotice = () => {
+  const simulator = useActiveSimulator();
   const { mode, provenance, version } = useReplayContextSnapshot();
   const { status } = useReplayRebuildSnapshot();
   const [dismissedVersion, setDismissedVersion] = useState<number | null>(null);
   if (mode !== 'replayFile' || provenance === 'none') return null;
   if (
     dismissedVersion === version &&
-    (status.kind === 'idle' || status.kind === 'done')
+    (simulator !== 'iracing' ||
+      status.kind === 'idle' ||
+      status.kind === 'done')
   )
     return null;
   return (
     <GantryReplayBanner
+      simulator={simulator}
       provenance={provenance}
       onDismiss={() => setDismissedVersion(version)}
     />

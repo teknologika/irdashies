@@ -55,6 +55,7 @@ describe('ReplayRebuildRuntime', () => {
     const mergeIncidents = vi.fn().mockResolvedValue(undefined);
     const runtime = new ReplayRebuildRuntime(
       { publish: vi.fn() } as unknown as ChannelBus,
+      () => 'iracing',
       () => undefined,
       mergeIncidents,
       vi.fn(),
@@ -81,6 +82,7 @@ describe('ReplayRebuildRuntime', () => {
     } as unknown as IrSdkSourceBridge;
     const runtime = new ReplayRebuildRuntime(
       { publish } as unknown as ChannelBus,
+      () => 'iracing',
       () => bridge,
       mergeIncidents,
       vi.fn(),
@@ -135,6 +137,7 @@ describe('ReplayRebuildRuntime', () => {
       } as unknown as IrSdkSourceBridge;
       const runtime = new ReplayRebuildRuntime(
         { publish: vi.fn() } as unknown as ChannelBus,
+        () => 'iracing',
         () => bridge,
         mergeIncidents,
         vi.fn(),
@@ -171,6 +174,7 @@ describe('ReplayRebuildRuntime', () => {
     try {
       const runtime = new ReplayRebuildRuntime(
         { publish: vi.fn() } as unknown as ChannelBus,
+        () => 'iracing',
         () =>
           ({
             triggerReplaySessionSearch: vi.fn(),
@@ -209,6 +213,7 @@ describe('ReplayRebuildRuntime', () => {
     } as unknown as IrSdkSourceBridge;
     const runtime = new ReplayRebuildRuntime(
       { publish: vi.fn() } as unknown as ChannelBus,
+      () => 'iracing',
       () => bridge,
       vi.fn().mockResolvedValue(undefined),
       vi.fn(),
@@ -251,6 +256,7 @@ describe('ReplayRebuildRuntime', () => {
     } as unknown as IrSdkSourceBridge;
     const runtime = new ReplayRebuildRuntime(
       { publish: vi.fn() } as unknown as ChannelBus,
+      () => 'iracing',
       () => bridge,
       vi.fn().mockResolvedValue(undefined),
       vi.fn(),
@@ -305,6 +311,7 @@ describe('ReplayRebuildRuntime', () => {
     } as unknown as IrSdkSourceBridge;
     const runtime = new ReplayRebuildRuntime(
       { publish } as unknown as ChannelBus,
+      () => 'iracing',
       () => bridge,
       vi.fn().mockResolvedValue(undefined),
       vi.fn(),
@@ -341,6 +348,7 @@ describe('ReplayRebuildRuntime', () => {
     const complete = vi.fn().mockResolvedValue(undefined);
     const runtime = new ReplayRebuildRuntime(
       { publish: vi.fn() } as unknown as ChannelBus,
+      () => 'iracing',
       () =>
         ({
           triggerReplaySessionSearch: vi.fn(),
@@ -376,6 +384,7 @@ it.each(['event', 'source'])(
     const complete = vi.fn();
     const runtime = new ReplayRebuildRuntime(
       { publish: vi.fn() } as unknown as ChannelBus,
+      () => 'iracing',
       () => undefined,
       merge,
       vi.fn(),
@@ -415,6 +424,7 @@ it('waits for history persistence on shutdown and never reports completion after
   const mergeLaps = vi.fn(() => pending.promise);
   const runtime = new ReplayRebuildRuntime(
     { publish: vi.fn() } as unknown as ChannelBus,
+    () => 'iracing',
     () => undefined,
     vi.fn(),
     mergeLaps,
@@ -451,6 +461,7 @@ it('retains all three completed stops on disk after Finish scan at the first sto
       const complete = vi.fn();
       const runtime = new ReplayRebuildRuntime(
         { publish: vi.fn() } as unknown as ChannelBus,
+        () => 'iracing',
         () => undefined,
         vi.fn(),
         vi.fn(),
@@ -482,7 +493,8 @@ it('retains all three completed stops on disk after Finish scan at the first sto
 
 function scanHarness(
   merge = vi.fn().mockResolvedValue(undefined),
-  thresholds = defaultIncidentThresholds
+  thresholds = defaultIncidentThresholds,
+  getSimulator: () => 'iracing' | 'lmu' | undefined = () => 'iracing'
 ) {
   const complete = vi.fn();
   const bridge = {
@@ -494,6 +506,7 @@ function scanHarness(
   const refresh = vi.fn();
   const runtime = new ReplayRebuildRuntime(
     bus as unknown as ChannelBus,
+    getSimulator,
     () => bridge as unknown as IrSdkSourceBridge,
     merge,
     vi.fn(),
@@ -823,5 +836,22 @@ it.each([
     await runtime.flushOnShutdown();
     expect(complete).toHaveBeenCalledOnce();
     expect(complete.mock.calls[0][0].sessionNums).toEqual([num]);
+  }
+);
+
+it.each(['lmu', undefined] as const)(
+  'rejects replay rebuilds on %s even with a session and replay methods',
+  async (simulator) => {
+    const { runtime, bridge, complete } = scanHarness(
+      undefined,
+      undefined,
+      () => simulator
+    );
+    await expect(runtime.start([0])).rejects.toThrow('requires iRacing');
+    await expect(runtime.resume()).rejects.toThrow('requires iRacing');
+    expect(runtime.getSnapshot().status.kind).toBe('idle');
+    expect(bridge.triggerReplaySessionSearch).not.toHaveBeenCalled();
+    expect(bridge.changeReplaySpeed).not.toHaveBeenCalled();
+    expect(complete).not.toHaveBeenCalled();
   }
 );

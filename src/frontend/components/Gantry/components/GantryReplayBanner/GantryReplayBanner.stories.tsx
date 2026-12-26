@@ -6,6 +6,7 @@ import { GantryChannelDecorator } from '@irdashies/storybook';
 
 const meta: Meta<typeof GantryReplayBanner> = {
   component: GantryReplayBanner,
+  args: { simulator: 'iracing' },
   title: 'widgets/Gantry/components/GantryReplayBanner',
   parameters: { layout: 'fullscreen' },
   argTypes: {

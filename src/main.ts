@@ -7,6 +7,7 @@ import { setupAppUpdatesBridge } from './app/bridge/appUpdatesBridge';
 import log from './app/logger';
 import {
   iRacingSDKSetup,
+  getActiveSimulator,
   getCurrentBridge,
   getIsMockSource,
   getSessionLifecycle,
@@ -589,6 +590,7 @@ void app.whenReady().then(async () => {
   setupPitStopRuntime(dashboard, replayContextRuntime);
   const runtime = new ReplayRebuildRuntime(
     channelBus,
+    getActiveSimulator,
     () => getCurrentBridge(),
     mergeIncidents,
     mergeLapHistory,

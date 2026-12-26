@@ -63,14 +63,48 @@ describe('GantryReplayBanner', () => {
     ['localNotArchived', "irDashies wasn't recording"],
     ['foreign', 'recorded on another computer'],
   ] as const)('shows the %s message', (provenance, text) => {
-    render(<GantryReplayBanner provenance={provenance} onDismiss={vi.fn()} />);
+    render(
+      <GantryReplayBanner
+        simulator="iracing"
+        provenance={provenance}
+        onDismiss={vi.fn()}
+      />
+    );
 
     expect(screen.getByRole('status').textContent).toContain(text);
   });
 
+  it.each(['lmu', null] as const)(
+    'keeps the replay notice without rebuild controls on %s',
+    (simulator) => {
+      render(
+        <GantryReplayBanner
+          simulator={simulator}
+          provenance="foreign"
+          onDismiss={vi.fn()}
+        />
+      );
+      expect(screen.getByRole('status').textContent).toContain(
+        'another computer'
+      );
+      expect(
+        screen.queryByRole('button', { name: 'Rebuild event log' })
+      ).toBeNull();
+      expect(
+        screen.getByRole('button', { name: 'Dismiss replay message' })
+      ).toBeTruthy();
+    }
+  );
+
   it('calls onDismiss from the close button', () => {
     const onDismiss = vi.fn();
-    render(<GantryReplayBanner provenance="foreign" onDismiss={onDismiss} />);
+    render(
+      <GantryReplayBanner
+        simulator="iracing"
+        provenance="foreign"
+        onDismiss={onDismiss}
+      />
+    );
 
     fireEvent.click(
       screen.getByRole('button', { name: 'Dismiss replay message' })
@@ -99,7 +133,13 @@ describe('GantryReplayBanner', () => {
       version: 1,
     });
 
-    render(<GantryReplayBanner provenance="foreign" onDismiss={vi.fn()} />);
+    render(
+      <GantryReplayBanner
+        simulator="iracing"
+        provenance="foreign"
+        onDismiss={vi.fn()}
+      />
+    );
     expect(screen.getByRole('status').textContent).toContain(
       'Incidents appear below as they are found.'
     );
@@ -115,7 +155,13 @@ describe('GantryReplayBanner', () => {
       cancel: vi.fn(),
       finishScan: vi.fn(),
     };
-    render(<GantryReplayBanner provenance="foreign" onDismiss={vi.fn()} />);
+    render(
+      <GantryReplayBanner
+        simulator="iracing"
+        provenance="foreign"
+        onDismiss={vi.fn()}
+      />
+    );
     const button = screen.getByRole('button', { name: 'Rebuild event log' });
     fireEvent.click(button);
     await Promise.resolve();
@@ -130,7 +176,13 @@ describe('GantryReplayBanner', () => {
       cancel: vi.fn(),
       finishScan: vi.fn(),
     };
-    render(<GantryReplayBanner provenance="foreign" onDismiss={vi.fn()} />);
+    render(
+      <GantryReplayBanner
+        simulator="iracing"
+        provenance="foreign"
+        onDismiss={vi.fn()}
+      />
+    );
     fireEvent.click(screen.getByRole('button', { name: 'Rebuild event log' }));
     expect(await screen.findByText(/Couldn’t update/)).toBeTruthy();
     expect(
@@ -155,7 +207,13 @@ describe('GantryReplayBanner', () => {
       },
       version: 1,
     });
-    render(<GantryReplayBanner provenance="foreign" onDismiss={vi.fn()} />);
+    render(
+      <GantryReplayBanner
+        simulator="iracing"
+        provenance="foreign"
+        onDismiss={vi.fn()}
+      />
+    );
     expect(
       screen.queryByRole('button', { name: 'Dismiss replay message' })
     ).toBeNull();
@@ -166,7 +224,11 @@ describe('GantryReplayBanner', () => {
 
   it('offers another scan after a completed reconstruction', () => {
     render(
-      <GantryReplayBanner provenance="reconstructed" onDismiss={vi.fn()} />
+      <GantryReplayBanner
+        simulator="iracing"
+        provenance="reconstructed"
+        onDismiss={vi.fn()}
+      />
     );
     expect(
       screen.getByRole('button', { name: 'Re-scan event log' })
@@ -174,7 +236,13 @@ describe('GantryReplayBanner', () => {
   });
 
   it('allows an archived event log to be scanned for missing events', () => {
-    render(<GantryReplayBanner provenance="archived" onDismiss={vi.fn()} />);
+    render(
+      <GantryReplayBanner
+        simulator="iracing"
+        provenance="archived"
+        onDismiss={vi.fn()}
+      />
+    );
     expect(
       screen.getByRole('button', { name: 'Scan for missing events' })
     ).toBeTruthy();
@@ -200,7 +268,13 @@ describe('GantryReplayBanner', () => {
       } as Session)
     );
 
-    render(<GantryReplayBanner provenance="foreign" onDismiss={vi.fn()} />);
+    render(
+      <GantryReplayBanner
+        simulator="iracing"
+        provenance="foreign"
+        onDismiss={vi.fn()}
+      />
+    );
     fireEvent.click(screen.getByRole('button', { name: 'Rebuild event log' }));
 
     expect(start).toHaveBeenCalledExactlyOnceWith([0, 1, 2]);
