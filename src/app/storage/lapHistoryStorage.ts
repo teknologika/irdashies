@@ -75,6 +75,11 @@ const WRITE_DEBOUNCE_MS = 2_000;
 /** Retention: the current race plus one previous race. Older files are pruned. */
 const PREVIOUS_SESSIONS_KEPT = 1;
 
+interface LiveBaseline {
+  recorded: LapHistorySnapshot | undefined;
+  merged: LapHistorySnapshot;
+}
+
 interface SessionCache {
   /**
    * Live snapshot and the session it was saved for. Serialised at write time,
@@ -83,6 +88,8 @@ interface SessionCache {
    */
   live: LapHistorySnapshot | null;
   liveSessionNum: number | null;
+  /** Archive committed while a partial live recording was starting. */
+  liveBaseline?: LiveBaseline;
   /** Finished sessions, as copies that no longer change. Keyed by SessionNum. */
   sealed: Map<number, LapHistorySnapshot>;
   /** Merges the sessions already on disk. Writes wait for it. */
@@ -343,7 +350,8 @@ async function serializeSession(entry: SessionCache): Promise<string | null> {
     live.sessionNum === entry.liveSessionNum &&
     hasCrossings(live)
   ) {
-    sessions.set(entry.liveSessionNum, live);
+    // Merge only at write time. The recorder owns the mutable rings.
+    sessions.set(entry.liveSessionNum, withLiveBaseline(entry, live));
   }
   if (sessions.size === 0) return null;
   // Stringify now: the live snapshot keeps mutating during the write.
@@ -425,7 +433,9 @@ async function saveLapHistoryInternal(
   const filePath = getFilePath(sessionId, storageDir);
   const entry = await ensureCache(filePath);
   if (sealed) {
-    entry.sealed.set(sessionNum, sealed);
+    entry.sealed.set(sessionNum, withLiveBaseline(entry, sealed));
+    if (entry.liveBaseline?.merged.sessionNum === sessionNum)
+      entry.liveBaseline = undefined;
     if (entry.liveSessionNum === sessionNum) {
       entry.live = null;
       entry.liveSessionNum = null;
@@ -544,11 +554,67 @@ export function __resetForTests(): void {
   pendingSaves.clear();
 }
 
+function withLiveBaseline(
+  entry: SessionCache,
+  snapshot: LapHistorySnapshot
+): LapHistorySnapshot {
+  const base = entry.liveBaseline;
+  return base !== undefined && base.merged.sessionNum === snapshot.sessionNum
+    ? addCrossings(recordedCrossings(snapshot, base), base.merged, 'fill')
+    : snapshot;
+}
+
+function recordedCrossings(
+  live: LapHistorySnapshot,
+  base: LiveBaseline
+): LapHistorySnapshot {
+  // Only real recording can roll the ring. Resolve that first so a scan can
+  // never displace a recorded crossing, even if a seal races the rename.
+  return base.recorded === undefined
+    ? live
+    : addCrossings(live, base.recorded, 'recording');
+}
+
+// Car slots can grow as the SDK discovers drivers. Pad only a detached
+// snapshot, keeping all existing ring offsets and the per-car capacity.
+function extendCars(
+  snapshot: LapHistorySnapshot,
+  cars: number
+): LapHistorySnapshot {
+  if (snapshot.carCount >= cars) return snapshot;
+  const expanded = copySnapshot(snapshot);
+  for (const field of ['count', 'start', 'dropped'] as const) {
+    const values = expanded[field];
+    if (values !== undefined) copyInto(values, snapshot[field], cars);
+  }
+  for (const field of [
+    'lap',
+    'sessionTime',
+    'classPosition',
+    'flags',
+    'position',
+  ] as const) {
+    const values = expanded[field];
+    if (values !== undefined)
+      copyInto(values, snapshot[field], cars * snapshot.capacity);
+  }
+  expanded.carCount = cars;
+  return expanded;
+}
+
 // Rebuilds fill holes in a car's ring. Never feed them through the live
 // append path, which overwrites the oldest crossing when the ring is full.
-function addCrossings(saved: LapHistorySnapshot, scan: LapHistorySnapshot) {
-  if (saved.capacity !== scan.capacity || saved.carCount !== scan.carCount)
+function addCrossings(
+  original: LapHistorySnapshot,
+  scan: LapHistorySnapshot,
+  policy: 'strict' | 'recording' | 'fill' = 'strict'
+): LapHistorySnapshot {
+  // LapHistoryRuntime and ReplayRebuildRuntime both use LapHistoryProcessor,
+  // whose capacity is fixed at LAP_HISTORY_CAPACITY. Reject older layouts
+  // here before writeRebuild can install one as the live baseline.
+  if (original.capacity !== scan.capacity)
     throw new Error('Incompatible lap history layout');
+  const saved = extendCars(original, scan.carCount);
   const result = copySnapshot(saved);
   if (saved.dropped || scan.dropped)
     result.dropped = saved.count.map(
@@ -572,19 +638,26 @@ function addCrossings(saved: LapHistorySnapshot, scan: LapHistorySnapshot) {
     const crossings = slots(saved);
     const laps = new Set(crossings.map(({ index }) => saved.lap[index]));
     for (const slot of slots(scan)) {
+      if (policy === 'fill' && crossings.length === capacity) break;
       const lap = scan.lap[slot.index];
       if (laps.has(lap)) continue;
       laps.add(lap);
       crossings.push(slot);
     }
     if (crossings.length === saved.count[car]) continue;
-    if (crossings.length > capacity) throw new Error('Lap history full');
+    if (crossings.length > capacity && policy === 'strict')
+      throw new Error('Lap history full');
     changed = true;
     if (scan.position && !result.position)
       result.position = new Array<number>(saved.lap.length).fill(0);
     crossings.sort(
       (a, b) => a.source.sessionTime[a.index] - b.source.sessionTime[b.index]
     );
+    if (crossings.length > capacity) {
+      crossings.splice(0, crossings.length - capacity);
+      result.dropped ??= new Array<number>(saved.carCount).fill(0);
+      writable(result.dropped)[car] = 1;
+    }
     writable(result.count)[car] = crossings.length;
     crossings.forEach(({ source, index }, i) => {
       const target = car * capacity + ((saved.start[car] + i) % capacity);
@@ -600,7 +673,7 @@ function addCrossings(saved: LapHistorySnapshot, scan: LapHistorySnapshot) {
       }
     });
   }
-  return changed ? result : saved;
+  return changed ? result : original;
 }
 
 export async function mergeLapHistory(
@@ -647,10 +720,17 @@ export async function mergeLapHistory(
       // A live seal can arrive while the atomic rename is pending. Keep
       // its values and add only missing crossings to its queued write.
       const latest = entry.sealed.get(num);
-      entry.sealed.set(
-        num,
-        latest && latest !== priorSeal ? addCrossings(latest, merged) : merged
-      );
+      // The rename has committed. Install that baseline before combining
+      // anything that can reject, so a failed union cannot flush a partial seal.
+      entry.sealed.set(num, merged);
+      const baseline: LiveBaseline = { recorded: saved, merged };
+      if (latest !== undefined && latest !== priorSeal) {
+        // A same-session restart must give these sealed laps precedence
+        // over reconstructed laps when the new recording fills the ring.
+        baseline.recorded = recordedCrossings(latest, baseline);
+        entry.sealed.set(num, addCrossings(baseline.recorded, merged, 'fill'));
+      }
+      if (entry.liveSessionNum === num) entry.liveBaseline = baseline;
     } finally {
       entry.writer.resume();
     }

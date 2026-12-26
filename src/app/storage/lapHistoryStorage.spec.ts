@@ -897,3 +897,141 @@ it('captures the session and crossings before the caller reuses a scan', async (
   expect(result.sessions[0].sessionNum).toBe(0);
   expect(readBack(result.sessions[0], 0)).toEqual([crossing]);
 });
+
+it.each([CAR_COUNT, CAR_COUNT - 1, CAR_COUNT + 1])(
+  'preserves archived, rebuilt and live laps after a concurrent %i-car save and seal',
+  async (cars): Promise<void> => {
+    const storage = await import('./lapHistoryStorage');
+    const atomic = await import('./atomicFile');
+    const write = atomic.writeFileAtomically;
+    const crossing = (lap: number): Crossing => ({
+      lap,
+      sessionTime: lap * 90 + 0.123,
+      classPosition: 2,
+      flags: 1,
+    });
+    const archived = makeSnapshot();
+    append(archived, 0, crossing(1));
+    append(archived, CAR_COUNT - 1, crossing(1));
+    await storage.mergeLapHistory('123', archived, tmpDir);
+    await storage.mergeLapHistory(
+      '123',
+      { ...archived, sessionNum: 1 },
+      tmpDir
+    );
+    const scan = makeSnapshot();
+    append(scan, 0, { ...crossing(1), flags: 0 });
+    append(scan, 0, crossing(2));
+    const live = makeSnapshot(cars);
+    append(live, 0, crossing(3));
+    const spy = vi
+      .spyOn(atomic, 'writeFileAtomically')
+      .mockImplementationOnce(async (target, payload): Promise<void> => {
+        await storage.saveLapHistory('123', live, tmpDir);
+        await write(target, payload);
+      });
+    try {
+      await storage.mergeLapHistory('123', scan, tmpDir);
+      const flushed = await storage.loadLapHistory('123', tmpDir);
+      if (flushed === null) throw new Error('Missing live archive');
+      expect(readBack(flushed.sessions[0], 0)).toEqual([1, 2, 3].map(crossing));
+      expect(readBack(live, 0)).toEqual([crossing(3)]);
+      append(live, 0, crossing(4));
+      await storage.sealLapHistorySession('123', live, tmpDir);
+      await storage.flushLapHistoryOnShutdown();
+      storage.__resetForTests();
+      await storage.mergeLapHistory('123', scan, tmpDir);
+      const reopened = await storage.loadLapHistory('123', tmpDir);
+      if (reopened === null) throw new Error('Missing sealed archive');
+      expect(readBack(reopened.sessions[0], 0)).toEqual(
+        [1, 2, 3, 4].map(crossing)
+      );
+      expect(readBack(reopened.sessions[0], CAR_COUNT - 1)).toEqual([
+        crossing(1),
+      ]);
+      expect(reopened.sessions[1]).toEqual({ ...archived, sessionNum: 1 });
+    } finally {
+      spy.mockRestore();
+    }
+  }
+);
+
+it.each(['live', 'seal', 'rollover', 'restart'] as const)(
+  'keeps original and incoming laps ahead of a scan at capacity during a %s save',
+  async (mode): Promise<void> => {
+    const storage = await import('./lapHistoryStorage');
+    const atomic = await import('./atomicFile');
+    const write = atomic.writeFileAtomically;
+    const capacity = mode === 'restart' ? 3 : 2;
+    const archived = makeSnapshot(1, capacity);
+    const scan = makeSnapshot(1, capacity);
+    const live = makeSnapshot(1, capacity);
+    const crossing = (lap: number): Crossing => ({
+      lap,
+      sessionTime: lap * 90,
+      classPosition: 1,
+      flags: 0,
+    });
+    append(archived, 0, crossing(1));
+    append(scan, 0, crossing(2));
+    append(live, 0, crossing(3));
+    await storage.mergeLapHistory('123', archived, tmpDir);
+    const spy = vi
+      .spyOn(atomic, 'writeFileAtomically')
+      .mockImplementationOnce(async (target, payload): Promise<void> => {
+        if (mode === 'restart') {
+          await storage.sealLapHistorySession('123', live, tmpDir);
+          const resumed = makeSnapshot(1, capacity);
+          append(resumed, 0, crossing(4));
+          await storage.saveLapHistory('123', resumed, tmpDir);
+        } else {
+          const save =
+            mode === 'seal'
+              ? storage.sealLapHistorySession
+              : storage.saveLapHistory;
+          await save('123', live, tmpDir);
+        }
+        await write(target, payload);
+      });
+    try {
+      await storage.mergeLapHistory('123', scan, tmpDir);
+      if (mode === 'rollover') append(live, 0, crossing(4));
+      if (mode === 'live' || mode === 'rollover')
+        await storage.sealLapHistorySession('123', live, tmpDir);
+      await storage.flushLapHistoryOnShutdown();
+      storage.__resetForTests();
+      const stored = await storage.loadLapHistory('123', tmpDir);
+      if (stored === null) throw new Error('Missing full archive');
+      const expected =
+        mode === 'restart' ? [1, 3, 4] : mode === 'rollover' ? [3, 4] : [1, 3];
+      expect(readBack(stored.sessions[0], 0)).toEqual(expected.map(crossing));
+      if (mode === 'rollover') expect(stored.sessions[0].dropped?.[0]).toBe(1);
+    } finally {
+      spy.mockRestore();
+    }
+  }
+);
+
+it('refuses a different archive capacity before attaching a live baseline', async (): Promise<void> => {
+  const { mergeLapHistory } = await import('./lapHistoryStorage');
+  const old = makeSnapshot(1, 8);
+  append(old, 0, { lap: 1, sessionTime: 90, classPosition: 1, flags: 0 });
+  const file = path.join(tmpDir, 'lap-history-123.json');
+  const original = JSON.stringify(fileOf(old));
+  fs.writeFileSync(file, original);
+  const sweep = new LapHistoryProcessor();
+  for (const lap of [2, 3]) {
+    sweep.onFrame({
+      SessionNum: { value: [0] },
+      SessionTime: { value: [lap * 90] },
+      CarIdxLap: { value: [lap] },
+    } as unknown as Telemetry);
+  }
+  const live = new LapHistoryProcessor();
+  expect(live.snapshot().capacity).toBe(LAP_HISTORY_CAPACITY);
+  expect(sweep.snapshot().capacity).toBe(live.snapshot().capacity);
+  await expect(
+    mergeLapHistory('123', sweep.snapshot(), tmpDir)
+  ).rejects.toThrow('Incompatible lap history layout');
+  expect(fs.readFileSync(file, 'utf8')).toBe(original);
+});
