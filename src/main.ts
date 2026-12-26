@@ -593,7 +593,8 @@ void app.whenReady().then(async () => {
     async (record) => {
       await saveRebuildRecord(record);
     },
-    () => replayContextRuntime.reloadArchive()
+    () => replayContextRuntime.reloadArchive(),
+    () => incidents.getThresholds()
   );
   replayRebuildRuntime = runtime;
   const stopStatus = runtime.watchSubscribers();

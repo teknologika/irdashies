@@ -1,5 +1,6 @@
 import type {
   Incident,
+  IncidentThresholds,
   LapHistorySnapshot,
   PitStopRecord,
   PitStopSessionKey,
@@ -29,6 +30,7 @@ const PUBLISH_INTERVAL_MS = 500;
 const INCIDENT_CHECKPOINT_INTERVAL_MS = 1000;
 
 interface RebuildProgress {
+  thresholds?: IncidentThresholds;
   incidents: Incident[];
   byCar: Map<number, Incident[]>;
   lapSnapshots: Map<number, LapHistorySnapshot>;
@@ -106,7 +108,8 @@ export class ReplayRebuildRuntime {
     private readonly onRebuildComplete: (
       record: ReplayRebuildRecord
     ) => Promise<void>,
-    private readonly onReplayContextRefresh: () => void | Promise<void>
+    private readonly onReplayContextRefresh: () => void | Promise<void>,
+    private readonly getThresholds?: () => IncidentThresholds | undefined
   ) {}
 
   watchSubscribers() {
@@ -286,6 +289,7 @@ export class ReplayRebuildRuntime {
 
     this.captureReplay();
     this.startSweep(sessionNums, 0, {
+      thresholds: this.getThresholds?.(),
       incidents: [],
       byCar: new Map(),
       lapSnapshots: new Map(),
@@ -330,7 +334,16 @@ export class ReplayRebuildRuntime {
       this.publish();
       return;
     }
-    this.reset();
+    try {
+      if (
+        scan.progress.incidents.length &&
+        this.currentSession?.WeekendInfo?.SubSessionID?.toString() ===
+          this.checkpointSubSessionId
+      )
+        await this.onReplayContextRefresh();
+    } finally {
+      this.reset();
+    }
   }
 
   finishScan(): void {
@@ -374,7 +387,9 @@ export class ReplayRebuildRuntime {
 
     this.sweepLapProc = new LapHistoryProcessor();
     this.sweepPitProc = new PitStopProcessor();
-    this.sweepIncidentProc = new IncidentProcessor();
+    this.sweepIncidentProc = new IncidentProcessor({
+      thresholds: progress.thresholds,
+    });
 
     if (this.currentSession) {
       this.sweepLapProc.init(this.currentSession);

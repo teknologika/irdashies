@@ -7,6 +7,7 @@ import type { IrSdkSourceBridge, Session, Telemetry } from '@irdashies/types';
 import { IncidentType } from '@irdashies/types';
 import { SessionState, TrackLocation } from '../../types/irSdk/enums';
 import type { ChannelBus } from '../bridge/channelBus';
+import { defaultIncidentThresholds } from './IncidentProcessor';
 import { ReplayRebuildRuntime } from './replayRebuildRuntime';
 
 const session = () =>
@@ -479,7 +480,10 @@ it('retains all three completed stops on disk after Finish scan at the first sto
   }
 });
 
-function scanHarness(merge = vi.fn().mockResolvedValue(undefined)) {
+function scanHarness(
+  merge = vi.fn().mockResolvedValue(undefined),
+  thresholds = defaultIncidentThresholds
+) {
   const complete = vi.fn();
   const bridge = {
     triggerReplaySessionSearch: vi.fn(),
@@ -495,7 +499,8 @@ function scanHarness(merge = vi.fn().mockResolvedValue(undefined)) {
     vi.fn(),
     vi.fn(),
     complete,
-    refresh
+    refresh,
+    () => thresholds
   );
   runtime.onSession(session());
   return { runtime, complete, bridge, bus, refresh };
@@ -659,3 +664,59 @@ it.each(['buffered', 'writing'])(
     expect(runtime.getSnapshot().status.kind).toBe('idle');
   }
 );
+
+it('waits for the cancelled scan archive lookup before returning to idle', async () => {
+  const merge = vi.fn().mockResolvedValue(undefined);
+  const { runtime, refresh, complete } = scanHarness(merge);
+  const lookup = Promise.withResolvers<undefined>();
+  refresh.mockReturnValue(lookup.promise);
+  await runtime.start([0]);
+  runtime.onFrame(frame(0, 0));
+  runtime.onFrame(frame(20, 0.4, true));
+  runtime.onFrame(frame(60, 1.2, true));
+  const cancelling = runtime.cancel();
+  await vi.waitFor(() => expect(refresh).toHaveBeenCalledOnce());
+  expect(merge).toHaveBeenCalledOnce();
+  expect(runtime.getSnapshot().status.kind).toBe('writing');
+  lookup.resolve(undefined);
+  await cancelling;
+  expect(runtime.getSnapshot().status.kind).toBe('idle');
+  expect(complete).not.toHaveBeenCalled();
+});
+
+it('uses configured pit thresholds and merges a visit once across threshold changes', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'rebuild-identity-'));
+  const { mergeIncidents, loadIncidents } =
+    await import('../storage/incidentStorage');
+  try {
+    for (const delay of [2, 0.6]) {
+      const merge = vi.fn((id, events) => mergeIncidents(id, events, dir));
+      const { runtime, bus } = scanHarness(merge, {
+        ...defaultIncidentThresholds,
+        pitEntryDurationSeconds: delay,
+      });
+      await runtime.start([0]);
+      runtime.onFrame(frame(0, 0));
+      runtime.onFrame(frame(10, 10, true));
+      runtime.onFrame(frame(20, 10.8, true));
+      if (delay === 2)
+        expect(
+          bus.publish.mock.calls.some(
+            ([channel]) => channel === 'replay.rebuild.incident'
+          )
+        ).toBe(false);
+      runtime.onFrame(frame(40, 12, true));
+      runtime.finishScan();
+      await runtime.flushOnShutdown();
+      expect(merge.mock.calls[0][1][0]).toMatchObject({
+        startedAt: 10,
+        sessionTime: delay === 2 ? 12 : 10.8,
+      });
+    }
+    const archived = await loadIncidents('123', dir);
+    expect(archived).toHaveLength(1);
+    expect(archived[0].sessionTime).toBe(12);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});

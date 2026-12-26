@@ -95,16 +95,45 @@ export interface Incident {
   type: IncidentType;
   lapDistPct: number;
   timestamp: number;
+  /** First observed session time of a pit visit, before its detection delay. */
+  startedAt?: number;
   debug?: IncidentDebugSnapshot;
 }
 
-export const isSameIncident = (a: Incident, b: Incident): boolean =>
-  a.sessionNum === b.sessionNum &&
-  a.carIdx === b.carIdx &&
-  a.type === b.type &&
-  // Allow sampling jitter without merging events a full cooldown apart.
-  Math.abs(a.sessionTime - b.sessionTime) <
-    INCIDENT_THRESHOLD_BOUNDS.cooldownSeconds.min;
+// Match the start of a sustained condition, keeping detection time for display.
+// Older pit archives only recorded the configured delay, not the observed start.
+function conditionStart(incident: Incident): number | undefined {
+  if (Number.isFinite(incident.startedAt)) return incident.startedAt;
+  const debug = incident.debug;
+  if (!debug) return undefined;
+  const elapsed =
+    debug.trigger === 'pit-entry'
+      ? debug.thresholds?.pitEntryDurationSeconds
+      : debug.trigger === 'off-track'
+        ? debug.carStateAtDetection?.offTrackForSeconds
+        : debug.trigger === 'sustained-slow'
+          ? debug.carStateAtDetection?.slowForSeconds
+          : undefined;
+  return elapsed !== undefined && Number.isFinite(elapsed) && elapsed >= 0
+    ? incident.sessionTime - elapsed
+    : undefined;
+}
+
+export const isSameIncident = (a: Incident, b: Incident): boolean => {
+  if (
+    a.sessionNum !== b.sessionNum ||
+    a.carIdx !== b.carIdx ||
+    a.type !== b.type
+  )
+    return false;
+  const startA = conditionStart(a);
+  const startB = conditionStart(b);
+  const delta =
+    startA !== undefined && startB !== undefined
+      ? startA - startB
+      : a.sessionTime - b.sessionTime;
+  return Math.abs(delta) < INCIDENT_THRESHOLD_BOUNDS.cooldownSeconds.min;
+};
 
 /** Which sessions the incident feed shows: every one, the live one, or one by number. */
 export type IncidentSessionFilter = 'all' | 'current' | number;

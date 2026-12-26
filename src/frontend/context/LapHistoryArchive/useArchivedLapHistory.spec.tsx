@@ -22,22 +22,45 @@ describe('useArchivedLapHistory', () => {
   it('reloads the same session once a rescan completes', async () => {
     const get = vi.fn().mockResolvedValue(history(2));
     installBridge(get);
-    const { unmount } = renderHook(() => useArchivedLapHistory(2, '123'));
+    const { unmount, result } = renderHook(() =>
+      useArchivedLapHistory(2, '123')
+    );
     await waitFor(() => expect(get).toHaveBeenCalledOnce());
+    act(() =>
+      useReplayRebuildStore.getState().setSnapshot({
+        version: 3,
+        status: {
+          kind: 'done',
+          incidentsTotal: 1,
+          lapsTotal: 3,
+          completedAt: 5,
+        },
+      })
+    );
+    await waitFor(() => expect(get).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(result.current).toEqual(history(2)));
+    const loaded = result.current;
+    act(() =>
+      useReplayRebuildStore
+        .getState()
+        .setSnapshot({ version: 4, status: { kind: 'preparing' } })
+    );
+    expect(result.current).toBe(loaded);
+    expect(get).toHaveBeenCalledTimes(2);
     act(() =>
       useReplayRebuildStore
         .getState()
         .setSnapshot({
-          version: 3,
+          version: 5,
           status: {
             kind: 'done',
-            incidentsTotal: 1,
-            lapsTotal: 3,
-            completedAt: 5,
+            incidentsTotal: 2,
+            lapsTotal: 4,
+            completedAt: 6,
           },
         })
     );
-    await waitFor(() => expect(get).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(get).toHaveBeenCalledTimes(3));
     unmount();
     useReplayRebuildStore.getState().reset();
   });

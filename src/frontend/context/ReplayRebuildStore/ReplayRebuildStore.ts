@@ -7,6 +7,7 @@ const INITIAL_REBUILD: ReplayRebuildSnapshot = {
 };
 
 interface ReplayRebuildState {
+  completedVersion: number;
   snapshot: ReplayRebuildSnapshot;
   reset: () => void;
   setSnapshot: (snapshot: ReplayRebuildSnapshot) => void;
@@ -14,8 +15,14 @@ interface ReplayRebuildState {
 
 export const useReplayRebuildStore = create<ReplayRebuildState>((set) => ({
   snapshot: INITIAL_REBUILD,
-  reset: () => set({ snapshot: INITIAL_REBUILD }),
-  setSnapshot: (snapshot) => set({ snapshot }),
+  completedVersion: 0,
+  reset: () => set({ snapshot: INITIAL_REBUILD, completedVersion: 0 }),
+  setSnapshot: (snapshot) =>
+    set(
+      snapshot.status.kind === 'done'
+        ? { snapshot, completedVersion: snapshot.version }
+        : { snapshot }
+    ),
 }));
 
 export const useReplayRebuildSnapshot = (): ReplayRebuildSnapshot =>

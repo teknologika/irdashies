@@ -19,9 +19,7 @@ export const useArchivedLapHistory = (
   eventId = ''
 ): LapHistorySnapshot | null => {
   const [loaded, setLoaded] = useState<Loaded | null>(null);
-  const revision = useReplayRebuildStore(({ snapshot }) =>
-    snapshot.status.kind === 'done' ? snapshot.version : 0
-  );
+  const revision = useReplayRebuildStore((state) => state.completedVersion);
   const key = sessionNum === null ? '' : `${eventId}:${sessionNum}:${revision}`;
 
   useEffect(() => {
