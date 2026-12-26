@@ -60,16 +60,17 @@ export async function flushReplayArchives(
   rebuild: Promise<void> | undefined,
   drains: readonly (() => Promise<void>)[]
 ): Promise<void> {
-  // Each writer waits only for its own first pass and the rebuild. Slow
-  // incident I/O must not delay a pending lap or pit save past the deadline.
-  await waitForShutdownWrites([
-    rebuild,
-    ...drains.map(async (drain): Promise<void> => {
-      const [initial] = await Promise.allSettled([drain(), rebuild]);
-      if (rebuild !== undefined) await drain();
-      if (initial.status === 'rejected') throw initial.reason;
-    }),
-  ]);
+  // Keep each pass as a separate result. A failed first write still needs
+  // a second pass after the merge, and neither error should hide the other.
+  const writes: Promise<void>[] = [];
+  const flush = async (drain: () => Promise<void>): Promise<void> => drain();
+  for (const drain of drains) {
+    const initial = flush(drain);
+    writes.push(initial);
+    if (rebuild !== undefined)
+      writes.push(Promise.allSettled([initial, rebuild]).then(() => drain()));
+  }
+  await waitForShutdownWrites([rebuild, ...writes]);
 }
 
 /** Defer failure reporting until independent saves settle or the quit deadline wins. */

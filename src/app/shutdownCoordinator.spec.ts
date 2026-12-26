@@ -181,9 +181,21 @@ it('reports both rebuild and archive failures after draining', async (): Promise
   const merge = new Error('merge failed');
   const archive = new Error('archive failed');
   const shutdown = flushReplayArchives(Promise.reject(merge), [
-    async (): Promise<void> => {
-      throw archive;
-    },
+    vi.fn().mockRejectedValueOnce(archive).mockResolvedValue(undefined),
   ]);
   await expect(shutdown).rejects.toMatchObject({ errors: [merge, archive] });
+});
+
+it('preserves both failures if the same writer rejects both passes', async (): Promise<void> => {
+  const first = new Error('initial flush failed');
+  const second = new Error('final flush failed');
+  const drain = vi
+    .fn()
+    .mockRejectedValueOnce(first)
+    .mockRejectedValueOnce(second);
+  await expect(
+    flushReplayArchives(Promise.resolve(), [drain])
+  ).rejects.toMatchObject({
+    errors: [first, second],
+  });
 });
