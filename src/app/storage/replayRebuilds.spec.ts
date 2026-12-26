@@ -65,3 +65,17 @@ it('does not report coverage for a different event under the requested filename'
   );
   expect(await loadRebuildRecord('123', storageDir)).toBeNull();
 });
+
+it.each(['0', '-1', '01', '9007199254740992', 'a/b', 'a\\b'])(
+  'rejects invalid event ID %s without changing valid coverage',
+  async (subSessionId): Promise<void> => {
+    const original = record(0, 8);
+    await saveRebuildRecord(original, storageDir);
+    await expect(
+      saveRebuildRecord({ ...record(1, 2), subSessionId }, storageDir)
+    ).rejects.toThrow('Invalid rebuild event ID');
+    expect(await loadRebuildRecord(subSessionId, storageDir)).toBeNull();
+    expect(await fsp.readdir(storageDir)).toEqual(['rebuild-123.json']);
+    expect(await loadRebuildRecord('123', storageDir)).toEqual(original);
+  }
+);

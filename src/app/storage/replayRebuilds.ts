@@ -1,6 +1,7 @@
 import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
 import logger from '../logger';
+import { isArchivableSubSessionId } from '../eventHistory';
 import {
   readForRebuild,
   serializeRebuild,
@@ -24,7 +25,12 @@ function getStorageDir(): string {
   return path.join(app.getPath('userData'), 'replay-rebuilds');
 }
 
-function getFilePath(subSessionId: string, storageDir: string): string {
+function getFilePath(subSessionId: string, storageDir: string): string | null {
+  if (
+    typeof subSessionId !== 'string' ||
+    !isArchivableSubSessionId(subSessionId)
+  )
+    return null;
   return path.join(storageDir, `${FILE_PREFIX}${subSessionId}.json`);
 }
 
@@ -54,6 +60,7 @@ export async function saveRebuildRecord(
   storageDir = getStorageDir()
 ): Promise<void> {
   const file = getFilePath(record.subSessionId, storageDir);
+  if (file === null) throw new Error('Invalid rebuild event ID');
   await serializeRebuild(file, async () => {
     const previous = await readForRebuild(file);
     if (
@@ -90,6 +97,7 @@ export async function loadRebuildRecord(
   storageDir = getStorageDir()
 ): Promise<ReplayRebuildRecord | null> {
   const filePath = getFilePath(subSessionId, storageDir);
+  if (filePath === null) return null;
   try {
     const text = await fsp.readFile(filePath, 'utf8');
     const parsed: unknown = JSON.parse(text);
