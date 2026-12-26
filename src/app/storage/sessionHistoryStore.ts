@@ -5,6 +5,8 @@ import logger from '../logger';
 import { writeFileAtomically } from './atomicFile';
 import { createDebouncedWrite } from './debouncedAtomicWriter';
 
+class SessionHistoryFullError extends Error {}
+
 interface SessionHistoryOptions<T> {
   filePath: string;
   fallbackFilePath?: string;
@@ -31,7 +33,7 @@ export function createSessionHistoryStore<T>({
   function serializeRebuildHistory(sessions: T[]): string {
     const payload = JSON.stringify({ version, sessions });
     if (sessions.length > maxSessions || Buffer.byteLength(payload) > maxBytes)
-      throw new Error('Session history full');
+      throw new SessionHistoryFullError('Session history full');
     return payload;
   }
 
@@ -115,25 +117,35 @@ export function createSessionHistoryStore<T>({
     return rows;
   }
 
-  // A recorder can have loaded before the scan. Keep one bounded baseline
-  // for subsequent partial saves, joining only at the debounced write.
+  // Track the recorded subset separately. A later partial save can fit with
+  // all recorded data but exceed the byte limit with scan additions included.
   let reconcilePending: (() => T[]) | undefined;
   function trackRebuild(
     archive: T[],
-    before: T[],
+    recorded: T[],
     combine: NonNullable<SessionHistoryOptions<T>['reconcileLive']>
   ): void {
     let baseline = archive;
-    let seen = before;
+    let seen = records;
+    const join = (saved: T, live: T): T => combine(saved, live, 'live');
     reconcilePending = (): T[] => {
-      if (records !== seen) {
-        const combined = combineLive(baseline, seen, (saved, live): T =>
-          combine(saved, live, 'live')
-        );
+      if (records === seen) return baseline;
+      const required = combineLive(recorded, seen, join);
+      try {
+        const combined = combineLive(baseline, seen, join);
         records = validateRebuild(combined);
         baseline = combined;
-        seen = records;
+      } catch (error) {
+        if (!(error instanceof SessionHistoryFullError)) throw error;
+        records = validateRebuild(required);
+        baseline = required;
+        logger.warn(
+          'Omitted replay additions to keep recorded history within capacity',
+          fileName
+        );
       }
+      recorded = required;
+      seen = records;
       return baseline;
     };
   }
@@ -188,23 +200,25 @@ export function createSessionHistoryStore<T>({
           if (!writer.isDirty()) {
             records = validated;
             if (reconcileLive !== undefined)
-              trackRebuild(next, records, reconcileLive);
+              trackRebuild(next, before, reconcileLive);
             return;
           }
           // A partial live session needs the whole committed row, including
           // visits the scan never saw. Never trim another session to fit.
           if (reconcileLive !== undefined) {
+            const recorded = combineLive(before, before, (saved, live): T =>
+              reconcileLive(saved, live, 'live')
+            );
             try {
               const combined = combineLive(next, before, (saved, live): T =>
                 reconcileLive(saved, live, 'rebuild')
               );
               records = validateRebuild(combined);
-              trackRebuild(combined, records, reconcileLive);
+              trackRebuild(combined, recorded, reconcileLive);
             } catch (error) {
-              // Only the scan is expendable. Restore omitted original visits
-              // alongside the queued live corrections before resuming writes.
-              trackRebuild(before, before, reconcileLive);
-              reconcilePending?.();
+              // The failed scan must not take a slot needed by a live visit.
+              records = validateRebuild(recorded);
+              trackRebuild(recorded, recorded, reconcileLive);
               throw error;
             }
             return;
