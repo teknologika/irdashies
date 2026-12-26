@@ -211,6 +211,8 @@ export async function mergeIncidents(
   const filePath = getFilePath(sessionId, storageDir);
   await serializeRebuild(filePath, async () => {
     const entry = await ensureCache(filePath);
+    // pause() waits for an in-flight shutdown flush and blocks new flushes
+    // through the atomic rename, so an older snapshot cannot land afterwards.
     await entry.writer.pause();
     try {
       const disk = await readForRebuild(filePath);

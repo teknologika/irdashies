@@ -163,6 +163,7 @@ import { PerfHeapProfiler } from './app/perfHeapProfiler';
 import {
   createBeforeQuitHandler,
   flushReplayArchives,
+  waitForShutdownWrites,
 } from './app/shutdownCoordinator';
 import { monitorDevParent } from './app/devParentMonitor';
 import { flushWindowMovementSaves } from './app/trackWindowMovement';
@@ -838,7 +839,7 @@ const handleBeforeQuit = createBeforeQuitHandler({
     const rebuild = replayRebuildRuntime?.flushOnShutdown();
     // Storage writes are debounced, so drain all pending queues within the
     // coordinator deadline before the process exits.
-    await Promise.all([
+    await waitForShutdownWrites([
       flushLapTracesOnShutdown(),
       pitLaneRuntime?.flush(),
       flushReferenceLapsOnShutdown(),
@@ -846,13 +847,13 @@ const handleBeforeQuit = createBeforeQuitHandler({
       personalBestDatabase?.flush(),
       flushDriverTagSettings(),
       drainLeagueSaves().then(flushLeagueSettings),
-      // Lap and pit merges pause their debounced writer and await in-flight
-      // writes before replacing an archive. Each flush rechecks pending work.
-      flushReplayArchives(
-        rebuild,
-        [flushLapHistoryOnShutdown, flushPitStopHistoryOnShutdown],
-        flushIncidentsOnShutdown
-      ),
+      // All three merges pause their writer and await in-flight writes
+      // before replacing an archive. Explicit flushes respect that pause.
+      flushReplayArchives(rebuild, [
+        flushIncidentsOnShutdown,
+        flushLapHistoryOnShutdown,
+        flushPitStopHistoryOnShutdown,
+      ]),
       knownLocalUserIds.flush(),
       flushRadarPoleSideOverrides(),
       releaseNotes?.flush(),

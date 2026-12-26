@@ -58,19 +58,30 @@ export function createBeforeQuitHandler({
 // during that write stays dirty for the next flush, even after it succeeds.
 export async function flushReplayArchives(
   rebuild: Promise<void> | undefined,
-  drains: (() => Promise<void>)[],
-  flushIncidents: () => Promise<void>
+  drains: readonly (() => Promise<void>)[]
 ): Promise<void> {
   // Each writer waits only for its own first pass and the rebuild. Slow
   // incident I/O must not delay a pending lap or pit save past the deadline.
-  const results = await Promise.allSettled([
-    Promise.resolve(rebuild).finally(flushIncidents),
-    ...drains.map(async (drain) => {
+  await waitForShutdownWrites([
+    rebuild,
+    ...drains.map(async (drain): Promise<void> => {
       const [initial] = await Promise.allSettled([drain(), rebuild]);
-      if (rebuild) await drain();
+      if (rebuild !== undefined) await drain();
       if (initial.status === 'rejected') throw initial.reason;
     }),
   ]);
-  const failure = results.find((result) => result.status === 'rejected');
-  if (failure) throw failure.reason;
+}
+
+/** Defer failure reporting until independent saves settle or the quit deadline wins. */
+export async function waitForShutdownWrites(
+  writes: readonly (Promise<unknown> | undefined)[]
+): Promise<void> {
+  const results = await Promise.allSettled(writes);
+  const failures = results.filter((result) => result.status === 'rejected');
+  if (failures.length === 1) throw failures[0].reason;
+  if (failures.length > 1)
+    throw new AggregateError(
+      failures.map(({ reason }) => reason),
+      'Multiple shutdown writes failed'
+    );
 }

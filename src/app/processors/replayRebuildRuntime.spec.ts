@@ -440,7 +440,7 @@ it('waits for history persistence on shutdown and never reports completion after
   await vi.waitFor(() => expect(mergeLaps).toHaveBeenCalled());
   expect(complete).not.toHaveBeenCalled();
   pending.reject(new Error('write failed'));
-  await shutdown;
+  await expect(shutdown).rejects.toThrow('write failed');
   expect(complete).not.toHaveBeenCalled();
   expect(runtime.getSnapshot().status).toMatchObject({
     kind: 'interrupted',
@@ -448,6 +448,7 @@ it('waits for history persistence on shutdown and never reports completion after
   });
   mergeLaps.mockResolvedValue(undefined);
   await runtime.resume();
+  await runtime.flushOnShutdown();
   expect(complete).toHaveBeenCalledOnce();
 });
 
@@ -893,3 +894,80 @@ it.each(['start', 'resume'] as const)(
     expect(runtime.getSnapshot().status.kind).toBe('idle');
   }
 );
+
+it('reports unsaved shutdown incidents and retains them for a successful retry', async (): Promise<void> => {
+  const failure = new Error('checkpoint disk full');
+  const merge = vi
+    .fn()
+    .mockRejectedValueOnce(failure)
+    .mockResolvedValue(undefined);
+  const { runtime } = scanHarness(merge);
+  await runtime.start([0]);
+  runtime.onFrame(frame(0, 0));
+  runtime.onFrame(frame(20, 0.4, true));
+  runtime.onFrame(frame(40, 0.8, true));
+  runtime.onFrame(frame(60, 1.2, true));
+  await expect(runtime.flushOnShutdown()).rejects.toMatchObject({
+    cause: failure,
+  });
+  await runtime.flushOnShutdown();
+  expect(merge).toHaveBeenCalledTimes(2);
+  expect(merge.mock.calls[1]).toEqual(merge.mock.calls[0]);
+});
+
+it('keeps each pit session and its stops stable while the first merge waits', async (): Promise<void> => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'rebuild-queued-pits-'));
+  const release = Promise.withResolvers<undefined>();
+  try {
+    const file = path.join(dir, 'pits.json');
+    const store = createPitStopHistoryStore(file);
+    const merge = vi.fn<typeof store.merge>(
+      async (key, stops): Promise<void> => {
+        await release.promise;
+        await store.merge(key, stops);
+      }
+    );
+    const runtime = new ReplayRebuildRuntime(
+      { publish: vi.fn() } as unknown as ChannelBus,
+      () => 'iracing',
+      () => undefined,
+      vi.fn(),
+      vi.fn(),
+      merge,
+      vi.fn(),
+      vi.fn()
+    );
+    runtime.onSession(session());
+    await runtime.start([0, 1]);
+    runtime.onFrame(frame(0, 0));
+    runtime.onFrame(frame(10, 10, true));
+    runtime.onFrame(frame(30, 40));
+    runtime.onFrame(frame(50, 0, false, SessionState.Racing, 1));
+    runtime.onFrame(frame(60, 15, true, SessionState.Racing, 1));
+    runtime.onFrame(frame(80, 55, false, SessionState.Racing, 1));
+    runtime.finishScan();
+    await vi.waitFor((): void => {
+      expect(merge).toHaveBeenCalledOnce();
+    });
+    const original = structuredClone(merge.mock.calls[0]);
+    runtime.onFrame(frame(90, 60, true, SessionState.Racing, 1));
+    await expect(runtime.start([1])).rejects.toThrow('already in progress');
+    release.resolve(undefined);
+    await runtime.flushOnShutdown();
+    expect(merge.mock.calls[0]).toEqual(original);
+    expect(merge).toHaveBeenCalledTimes(2);
+    const reopened = createPitStopHistoryStore(file);
+    await reopened.load();
+    for (const [sessionNum, entryTime, exitTime] of [
+      [0, 10, 40],
+      [1, 15, 55],
+    ]) {
+      expect(
+        reopened.get({ subSessionId: 123, sessionNum })?.stops
+      ).toMatchObject([{ entryTime, exitTime }]);
+    }
+  } finally {
+    release.resolve(undefined);
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});

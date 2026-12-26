@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   createBeforeQuitHandler,
   flushReplayArchives,
+  waitForShutdownWrites,
 } from './shutdownCoordinator';
 
 const flushPromises = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -100,13 +101,13 @@ it('drains pending saves immediately and late saves after a failed merge', async
   const merge = Promise.withResolvers<undefined>();
   const drains = [vi.fn(), vi.fn()];
   const incidents = vi.fn();
-  const shutdown = flushReplayArchives(merge.promise, drains, incidents);
+  const shutdown = flushReplayArchives(merge.promise, [...drains, incidents]);
   await flushPromises();
   for (const drain of drains) expect(drain).toHaveBeenCalledOnce();
-  expect(incidents).not.toHaveBeenCalled();
+  expect(incidents).toHaveBeenCalledTimes(1);
   merge.reject(new Error('merge failed'));
   await expect(shutdown).rejects.toThrow('merge failed');
-  expect(incidents).toHaveBeenCalledOnce();
+  expect(incidents).toHaveBeenCalledTimes(2);
   for (const drain of drains) expect(drain).toHaveBeenCalledTimes(2);
 });
 
@@ -121,11 +122,7 @@ it.each(['during', 'after'])(
       .mockResolvedValue(undefined);
     const writer = createDebouncedWrite(1000, save, vi.fn());
     writer.schedule();
-    const shutdown = flushReplayArchives(
-      merge.promise,
-      [writer.flush],
-      vi.fn()
-    );
+    const shutdown = flushReplayArchives(merge.promise, [writer.flush]);
     if (when === 'after') {
       first.resolve(undefined);
       await flushPromises();
@@ -148,11 +145,10 @@ it('defers a paused archive write until the merge resumes its writer', async () 
   writer.schedule();
   const merge = Promise.withResolvers<undefined>();
   const incidents = Promise.withResolvers<undefined>();
-  const shutdown = flushReplayArchives(
-    merge.promise,
-    [writer.flush],
-    () => incidents.promise
-  );
+  const shutdown = flushReplayArchives(merge.promise, [
+    writer.flush,
+    (): Promise<undefined> => incidents.promise,
+  ]);
   await flushPromises();
   expect(save).not.toHaveBeenCalled();
   expect(writer.isDirty()).toBe(true);
@@ -162,4 +158,32 @@ it('defers a paused archive write until the merge resumes its writer', async () 
   expect(save).toHaveBeenCalledOnce();
   incidents.resolve(undefined);
   await shutdown;
+});
+
+it('waits for other saves before reporting a replay failure and quitting', async (): Promise<void> => {
+  const settings = Promise.withResolvers<undefined>();
+  const failure = new Error('lap history write failed');
+  const harness = createHarness(async (): Promise<void> => {
+    const archives = flushReplayArchives(Promise.reject(failure), []);
+    await waitForShutdownWrites([archives, settings.promise]);
+  });
+  harness.handler(harness.event);
+  await flushPromises();
+  const quitWhileSaving = harness.quit.mock.calls.length;
+  settings.resolve(undefined);
+  await flushPromises();
+  expect(quitWhileSaving).toBe(0);
+  expect(harness.reportFailure).toHaveBeenCalledExactlyOnceWith(failure);
+  expect(harness.quit).toHaveBeenCalledOnce();
+});
+
+it('reports both rebuild and archive failures after draining', async (): Promise<void> => {
+  const merge = new Error('merge failed');
+  const archive = new Error('archive failed');
+  const shutdown = flushReplayArchives(Promise.reject(merge), [
+    async (): Promise<void> => {
+      throw archive;
+    },
+  ]);
+  await expect(shutdown).rejects.toMatchObject({ errors: [merge, archive] });
 });

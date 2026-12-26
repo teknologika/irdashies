@@ -82,7 +82,9 @@ export class ReplayRebuildRuntime {
     };
   }
   private currentSession: Session | null = null;
-  private finishing?: Promise<void>;
+  // Frame callbacks cannot await completion. Keep the outcome for shutdown
+  // without turning an interactive retry into an unhandled rejection.
+  private finishing?: Promise<Error | undefined>;
   private checkpointSubSessionId = '';
   private pendingIncidentSaves: Incident[] = [];
   private incidentSaveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -285,6 +287,7 @@ export class ReplayRebuildRuntime {
       `[ReplayRebuild] Starting rebuild for sessions ${sessionNums.join(', ')}`
     );
     this.completed = undefined;
+    this.finishing = undefined;
     this.state = { kind: 'preparing' };
     const preparing = this.state;
     await this.incidentSaveChain;
@@ -326,7 +329,8 @@ export class ReplayRebuildRuntime {
         interrupted.sessionNums,
         interrupted.progress
       );
-      return this.finishing;
+      await this.finishing;
+      return;
     }
     if (interrupted.retry === 'cancel') return this.cancel();
     this.captureReplay();
@@ -386,8 +390,15 @@ export class ReplayRebuildRuntime {
     // them before restoring playback, but let an in-flight archive write finish.
     if (this.state.kind !== 'writing') this.state = { kind: 'idle' };
     this.restoreReplay();
-    await this.finishing;
+    const failure = await this.finishing;
     await this.savePendingIncidents();
+    // The checkpoint queue retains failed batches for retry. A successful
+    // retry empties it even when an earlier attempt recorded an error.
+    if (this.pendingIncidentSaves.length > 0)
+      throw new Error('Replay incidents remain unsaved at shutdown', {
+        cause: this.incidentSaveError,
+      });
+    if (failure !== undefined) throw failure;
   }
 
   private startSweep(
@@ -580,7 +591,7 @@ export class ReplayRebuildRuntime {
   private async finishRebuild(
     sessionNums: number[],
     progress: RebuildProgress
-  ): Promise<void> {
+  ): Promise<Error | undefined> {
     this.state = { kind: 'writing' };
     this.publish();
 
@@ -668,6 +679,9 @@ export class ReplayRebuildRuntime {
             }
           : { kind: 'idle' };
       this.publish();
+      return err instanceof Error
+        ? err
+        : new Error('Failed to persist replay results', { cause: err });
     } finally {
       if (queue !== this.pendingIncidentSaves) this.reset();
       else this.restoreReplay();
@@ -695,6 +709,7 @@ export class ReplayRebuildRuntime {
   }
 
   private reset(): void {
+    this.finishing = undefined;
     if (this.incidentSaveTimer !== null) {
       clearTimeout(this.incidentSaveTimer);
       this.incidentSaveTimer = null;
