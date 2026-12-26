@@ -88,8 +88,8 @@ interface SessionCache {
    */
   live: LapHistorySnapshot | null;
   liveSessionNum: number | null;
-  /** Archive committed while a partial live recording was starting. */
-  liveBaseline?: LiveBaseline;
+  /** Rebuilt sessions can receive a partial recording even after the rename. */
+  liveBaselines: Map<number, LiveBaseline>;
   /** Finished sessions, as copies that no longer change. Keyed by SessionNum. */
   sealed: Map<number, LapHistorySnapshot>;
   /** Merges the sessions already on disk. Writes wait for it. */
@@ -367,6 +367,7 @@ async function ensureCache(filePath: string): Promise<SessionCache> {
     live: null,
     liveSessionNum: null,
     sealed: new Map(),
+    liveBaselines: new Map(),
     loaded: Promise.resolve(),
     writer: createArchiveWriter(
       filePath,
@@ -433,9 +434,14 @@ async function saveLapHistoryInternal(
   const filePath = getFilePath(sessionId, storageDir);
   const entry = await ensureCache(filePath);
   if (sealed) {
-    entry.sealed.set(sessionNum, withLiveBaseline(entry, sealed));
-    if (entry.liveBaseline?.merged.sessionNum === sessionNum)
-      entry.liveBaseline = undefined;
+    const base = entry.liveBaselines.get(sessionNum);
+    if (base === undefined) entry.sealed.set(sessionNum, sealed);
+    else {
+      const recorded = recordedCrossings(sealed, base);
+      const merged = addCrossings(recorded, base.merged, 'fill');
+      entry.liveBaselines.set(sessionNum, { recorded, merged });
+      entry.sealed.set(sessionNum, merged);
+    }
     if (entry.liveSessionNum === sessionNum) {
       entry.live = null;
       entry.liveSessionNum = null;
@@ -558,8 +564,11 @@ function withLiveBaseline(
   entry: SessionCache,
   snapshot: LapHistorySnapshot
 ): LapHistorySnapshot {
-  const base = entry.liveBaseline;
-  return base !== undefined && base.merged.sessionNum === snapshot.sessionNum
+  const base =
+    snapshot.sessionNum === null
+      ? undefined
+      : entry.liveBaselines.get(snapshot.sessionNum);
+  return base !== undefined
     ? addCrossings(recordedCrossings(snapshot, base), base.merged, 'fill')
     : snapshot;
 }
@@ -730,7 +739,9 @@ export async function mergeLapHistory(
         baseline.recorded = recordedCrossings(latest, baseline);
         entry.sealed.set(num, addCrossings(baseline.recorded, merged, 'fill'));
       }
-      if (entry.liveSessionNum === num) entry.liveBaseline = baseline;
+      // The recorder may have loaded the old file before the rename and
+      // publish its first crossing afterwards. Track each scanned session.
+      entry.liveBaselines.set(num, baseline);
     } finally {
       entry.writer.resume();
     }

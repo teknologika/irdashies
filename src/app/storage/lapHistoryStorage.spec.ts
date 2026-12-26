@@ -1035,3 +1035,41 @@ it('refuses a different archive capacity before attaching a live baseline', asyn
   ).rejects.toThrow('Incompatible lap history layout');
   expect(fs.readFileSync(file, 'utf8')).toBe(original);
 });
+
+it('keeps each rebuilt session when a partial recorder attaches after both scans finish', async (): Promise<void> => {
+  const storage = await import('./lapHistoryStorage');
+  const crossing = (lap: number): Crossing => ({
+    lap,
+    sessionTime: lap * 90,
+    classPosition: 1,
+    flags: 0,
+  });
+  for (const sessionNum of [0, 1]) {
+    const scan = { ...makeSnapshot(), sessionNum };
+    append(scan, 0, crossing(1));
+    append(scan, 0, crossing(2));
+    await storage.mergeLapHistory('123', scan, tmpDir);
+  }
+  for (const sessionNum of [1, 0]) {
+    const live = { ...makeSnapshot(), sessionNum };
+    append(live, 0, crossing(3));
+    await storage.saveLapHistory('123', live, tmpDir);
+    await storage.flushLapHistoryOnShutdown();
+    const saved = await storage.loadArchivedLapHistory(
+      '123',
+      sessionNum,
+      tmpDir
+    );
+    if (saved === null) throw new Error('Missing live session');
+    expect(readBack(saved, 0)).toEqual([1, 2, 3].map(crossing));
+    await storage.sealLapHistorySession('123', live, tmpDir);
+  }
+  await storage.flushLapHistoryOnShutdown();
+  storage.__resetForTests();
+  const reopened = await storage.loadLapHistory('123', tmpDir);
+  if (reopened === null) throw new Error('Missing archive');
+  for (const sessionNum of [0, 1])
+    expect(readBack(reopened.sessions[sessionNum], 0)).toEqual(
+      [1, 2, 3].map(crossing)
+    );
+});
