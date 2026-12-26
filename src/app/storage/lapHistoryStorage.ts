@@ -721,7 +721,15 @@ export async function mergeLapHistory(
       const priorSeal = entry.sealed.get(num);
       const saved = stored.sessions[num];
       const merged = saved ? addCrossings(saved, snapshot) : snapshot;
-      if (merged === saved) return;
+      // A fresh cache needs protection even if the scan added nothing.
+      // Across checkpoints the on-disk union also contains reconstructed
+      // laps, so retain the original recorded subset (which may be empty).
+      const prior = entry.liveBaselines.get(num);
+      if (merged === saved) {
+        if (prior === undefined)
+          entry.liveBaselines.set(num, { recorded: saved, merged });
+        return;
+      }
       stored.sessions[num] = merged;
       if (Object.keys(stored.sessions).length > MAX_SESSIONS_PER_FILE)
         throw new Error('Lap session archive full');
@@ -732,12 +740,23 @@ export async function mergeLapHistory(
       // The rename has committed. Install that baseline before combining
       // anything that can reject, so a failed union cannot flush a partial seal.
       entry.sealed.set(num, merged);
-      const baseline: LiveBaseline = { recorded: saved, merged };
+      const baseline: LiveBaseline = {
+        recorded: prior === undefined ? saved : prior.recorded,
+        merged,
+      };
       if (latest !== undefined && latest !== priorSeal) {
         // A same-session restart must give these sealed laps precedence
         // over reconstructed laps when the new recording fills the ring.
-        baseline.recorded = recordedCrossings(latest, baseline);
-        entry.sealed.set(num, addCrossings(baseline.recorded, merged, 'fill'));
+        const concurrent = entry.liveBaselines.get(num);
+        baseline.recorded =
+          concurrent !== undefined && concurrent !== prior
+            ? concurrent.recorded
+            : recordedCrossings(latest, baseline);
+        if (baseline.recorded !== undefined)
+          entry.sealed.set(
+            num,
+            addCrossings(baseline.recorded, merged, 'fill')
+          );
       }
       // The recorder may have loaded the old file before the rename and
       // publish its first crossing afterwards. Track each scanned session.

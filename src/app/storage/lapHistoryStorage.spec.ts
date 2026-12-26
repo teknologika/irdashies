@@ -975,7 +975,8 @@ it.each(['live', 'seal', 'rollover', 'restart'] as const)(
     append(archived, 0, crossing(1));
     append(scan, 0, crossing(2));
     append(live, 0, crossing(3));
-    await storage.mergeLapHistory('123', archived, tmpDir);
+    await storage.sealLapHistorySession('123', archived, tmpDir);
+    await storage.flushLapHistoryOnShutdown();
     const spy = vi
       .spyOn(atomic, 'writeFileAtomically')
       .mockImplementationOnce(async (target, payload): Promise<void> => {
@@ -1073,3 +1074,41 @@ it('keeps each rebuilt session when a partial recorder attaches after both scans
       [1, 2, 3].map(crossing)
     );
 });
+
+it.each(['unchanged', 'second checkpoint'] as const)(
+  'retains genuine crossings after a partial seal (%s scan)',
+  async (scenario): Promise<void> => {
+    const storage = await import('./lapHistoryStorage');
+    const crossing = (lap: number): Crossing => ({
+      lap,
+      sessionTime: 80 * lap,
+      classPosition: 1,
+      flags: 0,
+    });
+    const recorded = makeSnapshot(2, 2);
+    append(recorded, 0, crossing(1));
+    await storage.sealLapHistorySession('123', recorded, tmpDir);
+    await storage.flushLapHistoryOnShutdown();
+    storage.__resetForTests();
+    if (scenario === 'second checkpoint') {
+      const scan = makeSnapshot(2, 2);
+      append(scan, 0, crossing(3));
+      await storage.mergeLapHistory('123', scan, tmpDir);
+      const next = makeSnapshot(2, 2);
+      append(next, 1, crossing(1));
+      await storage.mergeLapHistory('123', next, tmpDir);
+    } else {
+      await storage.mergeLapHistory('123', recorded, tmpDir);
+    }
+    const partial = makeSnapshot(2, 2);
+    append(partial, 0, crossing(2));
+    await storage.sealLapHistorySession('123', partial, tmpDir);
+    await storage.flushLapHistoryOnShutdown();
+    storage.__resetForTests();
+    const saved = await storage.loadArchivedLapHistory('123', 0, tmpDir);
+    if (saved === null) throw new Error('Missing lap session');
+    expect(readBack(saved, 0)).toEqual([crossing(1), crossing(2)]);
+    if (scenario === 'second checkpoint')
+      expect(readBack(saved, 1)).toEqual([crossing(1)]);
+  }
+);
