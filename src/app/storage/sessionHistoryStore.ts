@@ -26,6 +26,13 @@ export function createSessionHistoryStore<T>({
   sanitize,
   sameSession,
 }: SessionHistoryOptions<T>) {
+  function serializeRebuildHistory(sessions: T[]) {
+    const payload = JSON.stringify({ version, sessions });
+    if (sessions.length > maxSessions || Buffer.byteLength(payload) > maxBytes)
+      throw new Error('Session history full');
+    return payload;
+  }
+
   const fileName = path.basename(filePath);
   let records: T[] = [];
   let loaded: Promise<boolean> | undefined;
@@ -100,6 +107,8 @@ export function createSessionHistoryStore<T>({
     mergeForRebuild(merge: (raw: unknown) => T[] | null) {
       return serializeRebuild(filePath, async () => {
         if (!(await load())) throw new Error('Unreadable history');
+        // A prior merge may have rejected after the atomic rename. Flush its
+        // queued live save before reading the archive for a retry.
         await writer.flush();
         await writer.pause();
         try {
@@ -112,17 +121,15 @@ export function createSessionHistoryStore<T>({
               : raw
           );
           if (!next) return;
-          const payload = JSON.stringify({ version, sessions: next });
-          if (
-            next.length > maxSessions ||
-            Buffer.byteLength(payload) > maxBytes
-          )
-            throw new Error('Session history full');
+          const payload = serializeRebuildHistory(next);
           if (writer.isDirty())
             throw new Error('Session history changed during rebuild');
           const validated = sanitize({ version, sessions: next });
           if (!validated || validated.length !== next.length)
             throw new Error('Invalid merged history');
+          // Sanitising can restore omitted fields such as stallEnteredAt.
+          // The next live save serializes this view, so it must fit too.
+          serializeRebuildHistory(validated);
           const before = records;
           await fsp.mkdir(path.dirname(filePath), { recursive: true });
           await writeFileAtomically(filePath, payload);
@@ -140,8 +147,10 @@ export function createSessionHistoryStore<T>({
             const updated =
               merge({ version, sessions: structuredClone(combined) }) ??
               combined;
-            if (updated.length > maxSessions)
-              throw new Error('Session history full');
+            // Both snapshots can fit separately but exceed the byte limit together.
+            // Check before replacing records so resume() can flush the queued live
+            // save unchanged if the rebuild additions no longer fit.
+            serializeRebuildHistory(updated);
             records = updated;
           } else records = validated;
         } finally {
