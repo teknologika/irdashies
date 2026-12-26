@@ -1,17 +1,9 @@
 import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
-import {
-  IncidentType,
-  isSameIncident,
-  type Incident,
-} from '../../types/raceControl';
+import { IncidentType, type Incident } from '../../types/raceControl';
 import { MAX_INCIDENTS_PER_SESSION } from '../eventHistory';
 import logger from '../logger';
-import {
-  readForRebuild,
-  serializeRebuild,
-  writeRebuild,
-} from './rebuildArchive';
+import { serializeRebuild, writeRebuild } from './rebuildArchive';
 import {
   createArchiveWriter,
   isArchiveFileId,
@@ -194,7 +186,7 @@ export function appendIncident(
   incident: Incident,
   storageDir = getStorageDir()
 ): Promise<void> {
-  // Queue live appends behind an in-flight merge for the same archive.
+  // Queue live appends behind an in-flight replacement for the same archive.
   const operation = serializeRebuild(getFilePath(sessionId, storageDir), () =>
     appendIncidentInternal(sessionId, incident, storageDir)
   );
@@ -202,7 +194,7 @@ export function appendIncident(
   return operation.finally(() => pendingAppends.delete(operation));
 }
 
-export async function mergeIncidents(
+export async function replaceIncidents(
   sessionId: string,
   incidents: readonly Incident[],
   storageDir = getStorageDir()
@@ -215,33 +207,14 @@ export async function mergeIncidents(
     // through the atomic rename, so an older snapshot cannot land afterwards.
     await entry.writer.pause();
     try {
-      const disk = await readForRebuild(filePath);
-      if (
-        disk !== undefined &&
-        (!Array.isArray(disk) || !disk.every(isIncident))
-      )
-        throw new Error('Invalid incident archive');
-      const merged: Incident[] = disk ?? [];
-      const ids = new Set(merged.map((item) => item.id));
-      // Include live appends that have not reached the debounced writer.
-      const pending = entry.incidents.filter((item) => !ids.has(item.id));
-      if (merged.length + pending.length > MAX_INCIDENTS_PER_SESSION)
+      if (incidents.length > MAX_INCIDENTS_PER_SESSION)
         throw new Error('Incident archive full');
-      merged.push(...pending);
-      const count = merged.length;
-      for (const incident of incidents) {
-        if (!merged.some((existing) => isSameIncident(existing, incident))) {
-          if (merged.length >= MAX_INCIDENTS_PER_SESSION)
-            throw new Error('Incident archive full');
-          merged.push(incident);
-        }
-      }
-      if (count === merged.length && !pending.length) return;
-      await writeRebuild(filePath, merged);
-      entry.incidents = merged;
+      const capture = [...incidents];
+      await writeRebuild(filePath, capture);
+      entry.incidents = capture;
     } catch (error) {
-      logger.error('[IncidentStorage] Failed to merge incidents:', error);
-      throw new Error('Failed to persist merged incidents', { cause: error });
+      logger.error('[IncidentStorage] Failed to replace incidents:', error);
+      throw new Error('Failed to persist rebuilt incidents', { cause: error });
     } finally {
       entry.writer.resume();
     }

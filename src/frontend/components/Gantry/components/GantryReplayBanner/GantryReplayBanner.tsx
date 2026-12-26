@@ -9,6 +9,7 @@ import {
   useTrackStateSelector,
 } from '@irdashies/context';
 
+import { ConfirmDialog } from '../../../Settings/components/ConfirmDialog';
 import type { ActiveSimulator } from '@irdashies/types';
 
 export type GantryReplayBannerProvenance =
@@ -34,6 +35,7 @@ export const GantryReplayBanner = memo(
   ({ simulator, provenance, onDismiss }: GantryReplayBannerProps) => {
     const [failureVersion, setFailureVersion] = useState<number | null>(null);
     const [startingVersion, setStartingVersion] = useState<number | null>(null);
+    const [confirming, setConfirming] = useState(false);
     const Icon = provenance === 'archived' ? FilmStrip : Info;
     const canRebuild = simulator === 'iracing';
     const rebuildSnapshot = useReplayRebuildSnapshot();
@@ -88,6 +90,7 @@ export const GantryReplayBanner = memo(
       }
     };
     const handleRebuild = () => {
+      setConfirming(false);
       setStartingVersion(rebuildSnapshot.version);
       return run(() => window.replayRebuildBridge?.start(rebuildSessionNums));
     };
@@ -116,18 +119,26 @@ export const GantryReplayBanner = memo(
             !isRunning &&
             !isInterrupted &&
             rebuildSessionNums.length > 0 && (
-              <button
-                type="button"
-                disabled={startingVersion === rebuildSnapshot.version}
-                onClick={handleRebuild}
-                className="shrink-0 rounded px-2 py-0.5 text-xs font-medium bg-amber-600/20 text-amber-300 hover:bg-amber-600/40 transition-colors"
-              >
-                {provenance === 'archived'
-                  ? 'Scan for missing events'
-                  : provenance === 'reconstructed'
-                    ? 'Re-scan event log'
-                    : 'Rebuild event log'}
-              </button>
+              <>
+                <button
+                  type="button"
+                  disabled={startingVersion === rebuildSnapshot.version}
+                  onClick={() => setConfirming(true)}
+                  className="shrink-0 rounded px-2 py-0.5 text-xs font-medium bg-amber-600/20 text-amber-300 hover:bg-amber-600/40 transition-colors"
+                >
+                  Rebuild event log
+                </button>
+                <ConfirmDialog
+                  variant="warning"
+                  focusCancel
+                  isOpen={confirming}
+                  title="Overwrite existing capture?"
+                  message="Scanning from the beginning will overwrite the existing capture for this event. Do you want to continue?"
+                  confirmText="Overwrite and scan"
+                  onCancel={() => setConfirming(false)}
+                  onConfirm={handleRebuild}
+                />
+              </>
             )}
           {canRebuild && isInterrupted && (
             <button
@@ -151,8 +162,7 @@ export const GantryReplayBanner = memo(
               </button>
             )}
           {canRebuild &&
-            (rebuildStatus.kind === 'sweeping' ||
-              (isInterrupted && retry !== 'cancel')) && (
+            (rebuildStatus.kind === 'sweeping' || isInterrupted) && (
               <button
                 type="button"
                 onClick={handleCancel}
@@ -203,6 +213,7 @@ export const GantryReplayNotice = () => {
     return null;
   return (
     <GantryReplayBanner
+      key={version}
       simulator={simulator}
       provenance={provenance}
       onDismiss={() => setDismissedVersion(version)}

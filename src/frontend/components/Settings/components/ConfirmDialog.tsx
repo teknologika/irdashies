@@ -12,6 +12,7 @@ interface ConfirmDialogProps {
   onConfirm: () => void;
   onCancel: () => void;
   onSecondary?: () => void;
+  focusCancel?: boolean;
   variant?: 'danger' | 'warning' | 'info';
 }
 
@@ -26,6 +27,7 @@ export const ConfirmDialog = ({
   onCancel,
   onSecondary,
   variant = 'danger',
+  focusCancel = variant === 'danger' || Boolean(secondaryText),
 }: ConfirmDialogProps) => {
   const t = useT('common');
   const confirmButtonRef = useRef<HTMLButtonElement>(null);
@@ -33,10 +35,6 @@ export const ConfirmDialog = ({
   const rootRef = useRef<HTMLDivElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   const messageId = useId();
-  // With a second choice the confirm button may undo something, as Replace
-  // does, so the safe Cancel takes the first focus there too.
-  const focusCancel = variant === 'danger' || Boolean(secondaryText);
-
   useEffect(() => {
     if (!isOpen) return;
 

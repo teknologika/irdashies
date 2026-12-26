@@ -147,6 +147,42 @@ describe('GantryReplayBanner', () => {
     expect(finishScan).toHaveBeenCalledOnce();
   });
 
+  it.each([
+    ['archived', 'Rebuild event log'],
+    ['reconstructed', 'Rebuild event log'],
+    ['foreign', 'Rebuild event log'],
+  ] as const)(
+    'lets users cancel %s scans before any data changes',
+    (provenance, name) => {
+      const start = vi.fn();
+      window.replayRebuildBridge = {
+        start,
+        resume: vi.fn(),
+        cancel: vi.fn(),
+        finishScan: vi.fn(),
+      };
+      render(
+        <GantryReplayBanner
+          simulator="iracing"
+          provenance={provenance}
+          onDismiss={vi.fn()}
+        />
+      );
+      fireEvent.click(screen.getByRole('button', { name }));
+      expect(
+        screen.getByText(/will overwrite the existing capture/i)
+      ).toBeTruthy();
+      expect(start).not.toHaveBeenCalled();
+      const cancel = screen.getByRole('button', { name: 'Cancel' });
+      expect(document.activeElement).toBe(cancel);
+      fireEvent.click(cancel);
+      expect(
+        screen.queryByText(/will overwrite the existing capture/i)
+      ).toBeNull();
+      expect(start).not.toHaveBeenCalled();
+    }
+  );
+
   it('blocks a second start before the scan status arrives', async () => {
     const start = vi.fn().mockResolvedValue(undefined);
     window.replayRebuildBridge = {
@@ -164,6 +200,7 @@ describe('GantryReplayBanner', () => {
     );
     const button = screen.getByRole('button', { name: 'Rebuild event log' });
     fireEvent.click(button);
+    fireEvent.click(screen.getByRole('button', { name: 'Overwrite and scan' }));
     await Promise.resolve();
     fireEvent.click(button);
     expect(start).toHaveBeenCalledOnce();
@@ -184,6 +221,7 @@ describe('GantryReplayBanner', () => {
       />
     );
     fireEvent.click(screen.getByRole('button', { name: 'Rebuild event log' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Overwrite and scan' }));
     expect(await screen.findByText(/Couldn’t update/)).toBeTruthy();
     expect(
       screen.getByRole('button', { name: 'Rebuild event log' })
@@ -231,11 +269,11 @@ describe('GantryReplayBanner', () => {
       />
     );
     expect(
-      screen.getByRole('button', { name: 'Re-scan event log' })
+      screen.getByRole('button', { name: 'Rebuild event log' })
     ).toBeTruthy();
   });
 
-  it('allows an archived event log to be scanned for missing events', () => {
+  it('allows an archived event log to be rebuilt', () => {
     render(
       <GantryReplayBanner
         simulator="iracing"
@@ -244,7 +282,7 @@ describe('GantryReplayBanner', () => {
       />
     );
     expect(
-      screen.getByRole('button', { name: 'Scan for missing events' })
+      screen.getByRole('button', { name: 'Rebuild event log' })
     ).toBeTruthy();
   });
 
@@ -276,6 +314,7 @@ describe('GantryReplayBanner', () => {
       />
     );
     fireEvent.click(screen.getByRole('button', { name: 'Rebuild event log' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Overwrite and scan' }));
 
     expect(start).toHaveBeenCalledExactlyOnceWith([0, 1, 2]);
   });

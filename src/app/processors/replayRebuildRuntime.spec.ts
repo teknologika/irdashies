@@ -52,12 +52,12 @@ const frame = (
 
 describe('ReplayRebuildRuntime', () => {
   it('rejects an empty session selection without changing replay state', async () => {
-    const mergeIncidents = vi.fn().mockResolvedValue(undefined);
+    const replaceIncidents = vi.fn().mockResolvedValue(undefined);
     const runtime = new ReplayRebuildRuntime(
       { publish: vi.fn() } as unknown as ChannelBus,
       () => 'iracing',
       () => undefined,
-      mergeIncidents,
+      replaceIncidents,
       vi.fn(),
       vi.fn(),
       vi.fn().mockResolvedValue(undefined),
@@ -69,12 +69,12 @@ describe('ReplayRebuildRuntime', () => {
       'No sessions selected for rebuild'
     );
     expect(runtime.getSnapshot().status.kind).toBe('idle');
-    expect(mergeIncidents).not.toHaveBeenCalled();
+    expect(replaceIncidents).not.toHaveBeenCalled();
   });
 
   it('streams a detected event before saving the completed rebuild', async () => {
     const publish = vi.fn();
-    const mergeIncidents = vi.fn().mockResolvedValue(undefined);
+    const replaceIncidents = vi.fn().mockResolvedValue(undefined);
     const bridge = {
       triggerReplaySessionSearch: vi.fn(),
       changeReplaySpeed: vi.fn(),
@@ -84,7 +84,7 @@ describe('ReplayRebuildRuntime', () => {
       { publish } as unknown as ChannelBus,
       () => 'iracing',
       () => bridge,
-      mergeIncidents,
+      replaceIncidents,
       vi.fn(),
       vi.fn(),
       vi.fn().mockResolvedValue(undefined),
@@ -111,7 +111,7 @@ describe('ReplayRebuildRuntime', () => {
       .map(([, incident]) => incident);
     expect(streamed).toHaveLength(1);
     expect(streamed[0].type).toBe(IncidentType.PitEntry);
-    expect(mergeIncidents).not.toHaveBeenCalled();
+    expect(replaceIncidents).not.toHaveBeenCalled();
 
     runtime.onFrame(frame(199, 2, true));
     await vi.waitFor(() =>
@@ -122,86 +122,25 @@ describe('ReplayRebuildRuntime', () => {
         )
       ).toBe(true)
     );
-    expect(mergeIncidents).toHaveBeenCalledWith('123', streamed);
+    expect(replaceIncidents).toHaveBeenCalledWith('123', streamed);
     expect(bridge.changeReplayPosition).toHaveBeenCalled();
   });
 
-  it('saves discovered incidents while the sweep is still running', async () => {
-    vi.useFakeTimers();
-    try {
-      const mergeIncidents = vi.fn().mockResolvedValue(undefined);
-      const bridge = {
-        triggerReplaySessionSearch: vi.fn(),
-        changeReplaySpeed: vi.fn(),
-        changeReplayPosition: vi.fn(),
-      } as unknown as IrSdkSourceBridge;
-      const runtime = new ReplayRebuildRuntime(
-        { publish: vi.fn() } as unknown as ChannelBus,
-        () => 'iracing',
-        () => bridge,
-        mergeIncidents,
-        vi.fn(),
-        vi.fn(),
-        vi.fn().mockResolvedValue(undefined),
-        vi.fn()
-      );
-
-      runtime.onSession(session());
-      runtime.onFrame(frame(6000, 100));
-      await runtime.start([0]);
-      runtime.onFrame(frame(0, 0));
-      runtime.onFrame(frame(24, 0.4, true));
-      runtime.onFrame(frame(48, 0.8, true));
-      runtime.onFrame(frame(72, 1.2, true));
-      expect(mergeIncidents).not.toHaveBeenCalled();
-
-      await vi.advanceTimersByTimeAsync(1000);
-
-      expect(runtime.getSnapshot().status.kind).toBe('sweeping');
-      expect(mergeIncidents).toHaveBeenCalledOnce();
-      expect(mergeIncidents.mock.calls[0][0]).toBe('123');
-      expect(mergeIncidents.mock.calls[0][1]).toMatchObject([
-        { type: IncidentType.PitEntry },
-      ]);
-      await runtime.cancel();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it('interrupts the scan if an incident checkpoint cannot be saved', async () => {
-    vi.useFakeTimers();
-    try {
-      const runtime = new ReplayRebuildRuntime(
-        { publish: vi.fn() } as unknown as ChannelBus,
-        () => 'iracing',
-        () =>
-          ({
-            triggerReplaySessionSearch: vi.fn(),
-            changeReplaySpeed: vi.fn(),
-            changeReplayPosition: vi.fn(),
-          }) as unknown as IrSdkSourceBridge,
-        vi.fn().mockRejectedValue(new Error('disk full')),
-        vi.fn(),
-        vi.fn(),
-        vi.fn().mockResolvedValue(undefined),
-        vi.fn()
-      );
-
-      runtime.onSession(session());
-      runtime.onFrame(frame(6000, 100));
-      await runtime.start([0]);
-      runtime.onFrame(frame(0, 0));
-      runtime.onFrame(frame(24, 0.4, true));
-      runtime.onFrame(frame(48, 0.8, true));
-      runtime.onFrame(frame(72, 1.2, true));
-
-      await vi.advanceTimersByTimeAsync(1000);
-
-      expect(runtime.getSnapshot().status.kind).toBe('interrupted');
-    } finally {
-      vi.useRealTimers();
-    }
+  it('discards an unfinished scan and restarts at time zero with no old incidents', async () => {
+    const save = vi.fn().mockResolvedValue(undefined);
+    const { runtime, bridge } = scanHarness(save);
+    await runtime.start([0]);
+    runtime.onFrame(frame(0, 0));
+    runtime.onFrame(frame(20, 0.4, true));
+    runtime.onFrame(frame(60, 1.2, true));
+    await runtime.cancel();
+    expect(save).not.toHaveBeenCalled();
+    await runtime.start([0]);
+    expect(bridge.triggerReplaySessionSearch).toHaveBeenLastCalledWith(0, 0);
+    runtime.onFrame(frame(0, 0));
+    runtime.finishScan();
+    await runtime.flushOnShutdown();
+    expect(save).toHaveBeenCalledExactlyOnceWith('123', []);
   });
 
   it('waits through CoolDown and advances on the next session frame', async () => {
@@ -378,15 +317,15 @@ describe('ReplayRebuildRuntime', () => {
 });
 
 it.each(['event', 'source'])(
-  'discards scan progress on a %s change and pins pending incidents to the original archive',
+  'discards scan progress on a %s change without writing a partial capture',
   async (change) => {
-    const merge = vi.fn().mockResolvedValue(undefined);
+    const replace = vi.fn().mockResolvedValue(undefined);
     const complete = vi.fn();
     const runtime = new ReplayRebuildRuntime(
       { publish: vi.fn() } as unknown as ChannelBus,
       () => 'iracing',
       () => undefined,
-      merge,
+      replace,
       vi.fn(),
       vi.fn(),
       complete,
@@ -408,12 +347,7 @@ it.each(['event', 'source'])(
     runtime.finishScan();
     await runtime.flushOnShutdown();
     expect(runtime.getSnapshot().status.kind).toBe('idle');
-    expect(merge).toHaveBeenCalledExactlyOnceWith(
-      '123',
-      expect.arrayContaining([
-        expect.objectContaining({ type: IncidentType.PitEntry }),
-      ])
-    );
+    expect(replace).not.toHaveBeenCalled();
     expect(complete).not.toHaveBeenCalled();
   }
 );
@@ -421,13 +355,13 @@ it.each(['event', 'source'])(
 it('waits for history persistence on shutdown and never reports completion after a failed write', async () => {
   const complete = vi.fn();
   const pending = Promise.withResolvers<undefined>();
-  const mergeLaps = vi.fn(() => pending.promise);
+  const replaceLaps = vi.fn(() => pending.promise);
   const runtime = new ReplayRebuildRuntime(
     { publish: vi.fn() } as unknown as ChannelBus,
     () => 'iracing',
     () => undefined,
     vi.fn(),
-    mergeLaps,
+    replaceLaps,
     vi.fn(),
     complete,
     vi.fn()
@@ -437,7 +371,7 @@ it('waits for history persistence on shutdown and never reports completion after
   runtime.onFrame(frame(0, 0));
   runtime.finishScan();
   const shutdown = runtime.flushOnShutdown();
-  await vi.waitFor(() => expect(mergeLaps).toHaveBeenCalled());
+  await vi.waitFor(() => expect(replaceLaps).toHaveBeenCalled());
   expect(complete).not.toHaveBeenCalled();
   pending.reject(new Error('write failed'));
   await expect(shutdown).rejects.toThrow('write failed');
@@ -446,13 +380,13 @@ it('waits for history persistence on shutdown and never reports completion after
     kind: 'interrupted',
     retry: 'finish',
   });
-  mergeLaps.mockResolvedValue(undefined);
+  replaceLaps.mockResolvedValue(undefined);
   await runtime.resume();
   await runtime.flushOnShutdown();
   expect(complete).toHaveBeenCalledOnce();
 });
 
-it('retains all three completed stops on disk after Finish scan at the first stop', async () => {
+it('overwrites three old stops after Finish scan at the first stop', async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'rebuild-pits-'));
   try {
     const file = path.join(dir, 'pits.json');
@@ -466,7 +400,7 @@ it('retains all three completed stops on disk after Finish scan at the first sto
         () => undefined,
         vi.fn(),
         vi.fn(),
-        store.merge,
+        store.replaceEvent,
         complete,
         vi.fn()
       );
@@ -486,14 +420,14 @@ it('retains all three completed stops on disk after Finish scan at the first sto
     };
     const before = await scan(3);
     expect(before).toHaveLength(3);
-    expect(await scan(1)).toEqual(before);
+    expect(await scan(1)).toHaveLength(1);
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
 
 function scanHarness(
-  merge = vi.fn().mockResolvedValue(undefined),
+  replace = vi.fn().mockResolvedValue(undefined),
   thresholds = defaultIncidentThresholds,
   getSimulator: () => 'iracing' | 'lmu' | undefined = () => 'iracing'
 ) {
@@ -509,7 +443,7 @@ function scanHarness(
     bus as unknown as ChannelBus,
     getSimulator,
     () => bridge as unknown as IrSdkSourceBridge,
-    merge,
+    replace,
     vi.fn(),
     vi.fn(),
     complete,
@@ -567,40 +501,6 @@ it('skips missing sessions in a race-only clip and republishes completion after 
   );
 });
 
-it.each(['cancel', 'finish'])(
-  'retains failed %s checkpoints and blocks a replacement scan until retry',
-  async (operation) => {
-    const write = Promise.withResolvers<undefined>();
-    const merge = vi
-      .fn()
-      .mockReturnValueOnce(write.promise)
-      .mockResolvedValue(undefined);
-    const { runtime, complete } = scanHarness(merge);
-    await runtime.start([0]);
-    runtime.onFrame(frame(0, 0));
-    runtime.onFrame(frame(20, 0.4, true));
-    runtime.onFrame(frame(40, 0.8, true));
-    runtime.onFrame(frame(60, 1.2, true));
-    const saving =
-      operation === 'cancel' ? runtime.cancel() : runtime.finishScan();
-    runtime.onFrame(frame(199, 3));
-    await vi.waitFor(() => expect(merge).toHaveBeenCalledOnce());
-    write.reject(new Error('disk full'));
-    await saving;
-    await vi.waitFor(() =>
-      expect(runtime.getSnapshot().status).toMatchObject({
-        kind: 'interrupted',
-        retry: operation,
-      })
-    );
-    expect(complete).not.toHaveBeenCalled();
-    await expect(runtime.start([0])).rejects.toThrow();
-    await runtime.resume();
-    expect(merge.mock.calls[1]).toEqual(merge.mock.calls[0]);
-    expect(complete).toHaveBeenCalledTimes(operation === 'cancel' ? 0 : 1);
-  }
-);
-
 it('continues past halfway and completes when the remaining-frame counter reaches zero', async () => {
   const { runtime, complete } = scanHarness();
   await runtime.start([0, 1]);
@@ -656,8 +556,8 @@ it.each(['buffered', 'writing'])(
   'does not recreate cleared incidents from a %s scan',
   async (phase) => {
     const pending = Promise.withResolvers<undefined>();
-    const merge = vi.fn().mockReturnValue(pending.promise);
-    const { runtime, complete } = scanHarness(merge);
+    const replace = vi.fn().mockReturnValue(pending.promise);
+    const { runtime, complete } = scanHarness(replace);
     await runtime.start([0]);
     runtime.onFrame(frame(0, 0));
     runtime.onFrame(frame(20, 0.4, true));
@@ -667,45 +567,26 @@ it.each(['buffered', 'writing'])(
     expect(runtime.getSnapshot().status.kind).toBe('sweeping');
     if (phase === 'writing') {
       runtime.finishScan();
-      await vi.waitFor(() => expect(merge).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(replace).toHaveBeenCalledOnce());
     }
     runtime.onArchiveRemoval('123');
     pending.resolve(undefined);
     await runtime.flushOnShutdown();
     await runtime.resume();
-    expect(merge).toHaveBeenCalledTimes(phase === 'writing' ? 1 : 0);
+    expect(replace).toHaveBeenCalledTimes(phase === 'writing' ? 1 : 0);
     expect(complete).not.toHaveBeenCalled();
     expect(runtime.getSnapshot().status.kind).toBe('idle');
   }
 );
 
-it('waits for the cancelled scan archive lookup before returning to idle', async () => {
-  const merge = vi.fn().mockResolvedValue(undefined);
-  const { runtime, refresh, complete } = scanHarness(merge);
-  const lookup = Promise.withResolvers<undefined>();
-  refresh.mockReturnValue(lookup.promise);
-  await runtime.start([0]);
-  runtime.onFrame(frame(0, 0));
-  runtime.onFrame(frame(20, 0.4, true));
-  runtime.onFrame(frame(60, 1.2, true));
-  const cancelling = runtime.cancel();
-  await vi.waitFor(() => expect(refresh).toHaveBeenCalledOnce());
-  expect(merge).toHaveBeenCalledOnce();
-  expect(runtime.getSnapshot().status.kind).toBe('writing');
-  lookup.resolve(undefined);
-  await cancelling;
-  expect(runtime.getSnapshot().status.kind).toBe('idle');
-  expect(complete).not.toHaveBeenCalled();
-});
-
-it('uses configured pit thresholds and merges a visit once across threshold changes', async () => {
+it('uses configured pit thresholds and replaces the prior incident when thresholds change', async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'rebuild-identity-'));
-  const { mergeIncidents, loadIncidents } =
+  const { replaceIncidents, loadIncidents } =
     await import('../storage/incidentStorage');
   try {
     for (const delay of [2, 0.6]) {
-      const merge = vi.fn((id, events) => mergeIncidents(id, events, dir));
-      const { runtime, bus } = scanHarness(merge, {
+      const replace = vi.fn((id, events) => replaceIncidents(id, events, dir));
+      const { runtime, bus } = scanHarness(replace, {
         ...defaultIncidentThresholds,
         pitEntryDurationSeconds: delay,
       });
@@ -722,14 +603,14 @@ it('uses configured pit thresholds and merges a visit once across threshold chan
       runtime.onFrame(frame(40, 12, true));
       runtime.finishScan();
       await runtime.flushOnShutdown();
-      expect(merge.mock.calls[0][1][0]).toMatchObject({
+      expect(replace.mock.calls[0][1][0]).toMatchObject({
         startedAt: 10,
         sessionTime: delay === 2 ? 12 : 10.8,
       });
     }
     const archived = await loadIncidents('123', dir);
     expect(archived).toHaveLength(1);
-    expect(archived[0].sessionTime).toBe(12);
+    expect(archived[0].sessionTime).toBe(10.8);
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }
@@ -885,7 +766,7 @@ it.each(['start', 'resume'] as const)(
       bridge.triggerReplaySessionSearch.mockClear();
       bridge.changeReplaySpeed.mockClear();
     }
-    // Both commands yield to the checkpoint queue even when it is empty.
+    // Both commands yield to the shutdown guard.
     const pending = command === 'start' ? runtime.start([0]) : runtime.resume();
     const shutdown = runtime.flushOnShutdown();
     await Promise.all([pending, shutdown]);
@@ -895,36 +776,16 @@ it.each(['start', 'resume'] as const)(
   }
 );
 
-it('reports unsaved shutdown incidents and retains them for a successful retry', async (): Promise<void> => {
-  const failure = new Error('checkpoint disk full');
-  const merge = vi
-    .fn()
-    .mockRejectedValueOnce(failure)
-    .mockResolvedValue(undefined);
-  const { runtime } = scanHarness(merge);
-  await runtime.start([0]);
-  runtime.onFrame(frame(0, 0));
-  runtime.onFrame(frame(20, 0.4, true));
-  runtime.onFrame(frame(40, 0.8, true));
-  runtime.onFrame(frame(60, 1.2, true));
-  await expect(runtime.flushOnShutdown()).rejects.toMatchObject({
-    cause: failure,
-  });
-  await runtime.flushOnShutdown();
-  expect(merge).toHaveBeenCalledTimes(2);
-  expect(merge.mock.calls[1]).toEqual(merge.mock.calls[0]);
-});
-
-it('keeps each pit session and its stops stable while the first merge waits', async (): Promise<void> => {
+it('keeps each pit session and its stops stable while the event write waits', async (): Promise<void> => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'rebuild-queued-pits-'));
   const release = Promise.withResolvers<undefined>();
   try {
     const file = path.join(dir, 'pits.json');
     const store = createPitStopHistoryStore(file);
-    const merge = vi.fn<typeof store.merge>(
+    const replace = vi.fn<typeof store.replaceEvent>(
       async (key, stops): Promise<void> => {
         await release.promise;
-        await store.merge(key, stops);
+        await store.replaceEvent(key, stops);
       }
     );
     const runtime = new ReplayRebuildRuntime(
@@ -933,7 +794,7 @@ it('keeps each pit session and its stops stable while the first merge waits', as
       () => undefined,
       vi.fn(),
       vi.fn(),
-      merge,
+      replace,
       vi.fn(),
       vi.fn()
     );
@@ -947,15 +808,15 @@ it('keeps each pit session and its stops stable while the first merge waits', as
     runtime.onFrame(frame(80, 55, false, SessionState.Racing, 1));
     runtime.finishScan();
     await vi.waitFor((): void => {
-      expect(merge).toHaveBeenCalledOnce();
+      expect(replace).toHaveBeenCalledOnce();
     });
-    const original = structuredClone(merge.mock.calls[0]);
+    const original = structuredClone(replace.mock.calls[0]);
     runtime.onFrame(frame(90, 60, true, SessionState.Racing, 1));
     await expect(runtime.start([1])).rejects.toThrow('already in progress');
     release.resolve(undefined);
     await runtime.flushOnShutdown();
-    expect(merge.mock.calls[0]).toEqual(original);
-    expect(merge).toHaveBeenCalledTimes(2);
+    expect(replace.mock.calls[0]).toEqual(original);
+    expect(replace).toHaveBeenCalledOnce();
     const reopened = createPitStopHistoryStore(file);
     await reopened.load();
     for (const [sessionNum, entryTime, exitTime] of [

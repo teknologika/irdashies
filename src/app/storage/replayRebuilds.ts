@@ -2,11 +2,7 @@ import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
 import logger from '../logger';
 import { isArchivableSubSessionId } from '../eventHistory';
-import {
-  readForRebuild,
-  serializeRebuild,
-  writeRebuild,
-} from './rebuildArchive';
+import { serializeRebuild, writeRebuild } from './rebuildArchive';
 
 export interface ReplayRebuildRecord {
   subSessionId: string;
@@ -62,33 +58,7 @@ export async function saveRebuildRecord(
   const file = getFilePath(record.subSessionId, storageDir);
   if (file === null) throw new Error('Invalid rebuild event ID');
   await serializeRebuild(file, async () => {
-    const previous = await readForRebuild(file);
-    if (
-      previous !== undefined &&
-      (!isRecord(previous) || previous.subSessionId !== record.subSessionId)
-    )
-      throw new Error('Invalid rebuild record');
-    const coverage = new Map(
-      previous?.coverage.map((item) => [item.sessionNum, item]) ?? []
-    );
-    for (const item of record.coverage) {
-      const old = coverage.get(item.sessionNum);
-      coverage.set(item.sessionNum, {
-        ...item,
-        lapsFound: Math.max(item.lapsFound, old?.lapsFound ?? 0),
-        lapsInResults: Math.max(item.lapsInResults, old?.lapsInResults ?? 0),
-      });
-    }
-    const updated: ReplayRebuildRecord = {
-      ...record,
-      sessionNums: [
-        ...new Set([...(previous?.sessionNums ?? []), ...record.sessionNums]),
-      ].sort((a, b) => a - b),
-      coverage: [...coverage.values()].sort(
-        (a, b) => a.sessionNum - b.sessionNum
-      ),
-    };
-    await writeRebuild(file, updated);
+    await writeRebuild(file, record);
   });
 }
 

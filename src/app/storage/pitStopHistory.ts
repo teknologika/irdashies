@@ -181,55 +181,6 @@ const sanitizeRecord = (
 const sameKey = (a: PitStopSessionKey, b: PitStopSessionKey) =>
   a.subSessionId === b.subSessionId && a.sessionNum === b.sessionNum;
 
-function sameVisit(a: PitStopRecord, b: PitStopRecord): boolean {
-  return (
-    a.carIdx === b.carIdx &&
-    a.exitTime !== null &&
-    b.exitTime !== null &&
-    a.entryTime <= b.exitTime &&
-    b.entryTime <= a.exitTime
-  );
-}
-
-function reconcileLive(
-  archive: StoredRecord,
-  live: StoredRecord,
-  mode: 'rebuild' | 'live'
-): StoredRecord {
-  const stops = [...archive.stops];
-  let id = stops.reduce((max, item) => Math.max(max, item.id), 0);
-  for (const visit of live.stops) {
-    const index = stops.findIndex((old) => sameVisit(old, visit));
-    if (index >= 0) {
-      // The live recorder owns corrections, but its IDs can restart at one.
-      const old = stops[index];
-      stops[index] = {
-        ...old,
-        ...visit,
-        id: old.id,
-        interrupted: visit.interrupted,
-        endedWithSession: visit.endedWithSession,
-        completionUnknown: visit.completionUnknown,
-      };
-    } else {
-      if (mode === 'rebuild' && stops.length >= PIT_STOP_CAPACITY)
-        throw new Error('Pit history full');
-      stops.push({ ...visit, id: ++id });
-    }
-  }
-  stops.sort((a, b) => a.entryTime - b.entryTime);
-  return {
-    ...archive,
-    ...live,
-    // Only a real live save can age out the oldest visits.
-    stops: mode === 'live' ? stops.slice(-PIT_STOP_CAPACITY) : stops,
-    tyres:
-      live.tyres === undefined
-        ? archive.tyres
-        : { ...archive.tyres, ...live.tyres },
-  };
-}
-
 /** Valid records, newest first, without duplicates; null for a bad file. */
 export function sanitizePitStopHistory(value: unknown): StoredRecord[] | null {
   if (!value || typeof value !== 'object') return null;
@@ -252,15 +203,25 @@ export function sanitizePitStopHistory(value: unknown): StoredRecord[] | null {
 }
 
 export interface PitStopHistoryStore {
+  replaceEvent(
+    subSessionId: number,
+    sessions: ReadonlyMap<number, readonly PitStopRecord[]>
+  ): Promise<void>;
   /** True if the previous file was readable or absent. */
   load(): Promise<boolean>;
   /** The finished stops and counts saved for a session, from memory. */
   get(key: PitStopSessionKey): PitStopArchive | null;
   /** Replaces the session's archive. Writes are debounced. */
   save(key: PitStopSessionKey, archive: PitStopArchive): void;
-  merge(key: PitStopSessionKey, stops: readonly PitStopRecord[]): Promise<void>;
   /** Writes any pending change now. */
   flush(): Promise<void>;
+}
+
+function finishedStops(stops: readonly PitStopRecord[]): PitStopRecord[] {
+  return stops
+    .filter((stop) => stop.exitTime !== null)
+    .slice(-PIT_STOP_CAPACITY)
+    .map((stop) => ({ ...stop, stallEnteredAt: null }));
 }
 
 export function createPitStopHistoryStore(
@@ -277,7 +238,6 @@ export function createPitStopHistoryStore(
     debounceMs: WRITE_DEBOUNCE_MS,
     sanitize: sanitizePitStopHistory,
     sameSession: sameKey,
-    reconcileLive,
   });
   return {
     load: history.load,
@@ -291,54 +251,29 @@ export function createPitStopHistoryStore(
           }
         : null;
     },
-    merge(key, stops) {
-      if (
-        !isId(key.subSessionId) ||
-        !isInt(key.sessionNum) ||
-        key.sessionNum < 0
-      )
-        throw new Error('Invalid pit session');
-      return history.mergeForRebuild((raw) => {
-        const file = raw as StoredFile | undefined;
-        const sessions = file === undefined ? [] : sanitizePitStopHistory(file);
-        if (
-          !sessions ||
-          (file &&
-            (sessions.length !== file.sessions.length ||
-              file.sessions.some(
-                (record) => record.stops.length > PIT_STOP_CAPACITY
-              )))
-        )
-          throw new Error('Invalid pit history');
-        // Keep original objects, including any optional fields unknown to this version.
-        const records = file?.version === 1 ? sessions : (file?.sessions ?? []);
-        const existing = records.find((row) => sameKey(row, key));
-        const merged = [...(existing?.stops ?? [])];
-        let id = merged.reduce((max, stop) => Math.max(max, stop.id), 0);
-        for (const stop of stops) {
-          const exit = stop.exitTime;
-          if (exit === null) continue;
-          // IDs are local to a scan. Match the same car's overlapping pit visit.
-          if (merged.some((old) => sameVisit(old, stop))) continue;
-          const addition = sanitizeStop({ ...stop, id: ++id }, false);
-          if (!addition) throw new Error('Invalid rebuilt stop');
-          if (merged.length >= PIT_STOP_CAPACITY)
-            throw new Error('Pit history full');
-          merged.push(addition);
-        }
-        if (merged.length === (existing?.stops.length ?? 0)) return null;
-        merged.sort((a, b) => a.entryTime - b.entryTime);
-        if (existing) existing.stops = merged;
-        else records.unshift({ ...key, savedAt: now(), stops: merged });
-        return records;
-      });
+    async replaceEvent(subSessionId, sessions) {
+      if (!isId(subSessionId)) throw new Error('Invalid pit event');
+      const capture: StoredRecord[] = [];
+      for (const [sessionNum, stops] of sessions) {
+        if (!isInt(sessionNum) || sessionNum < 0)
+          throw new Error('Invalid pit session');
+        const finished = finishedStops(stops);
+        if (finished.length)
+          capture.push({
+            subSessionId,
+            sessionNum,
+            savedAt: now(),
+            stops: finished,
+          });
+      }
+      await history.replaceWhere(
+        (row) => row.subSessionId === subSessionId,
+        capture
+      );
     },
     save(key, { stops, tyres }) {
       if (!isId(key.subSessionId) || !isInt(key.sessionNum)) return;
-      const finished = stops
-        .filter((stop) => stop.exitTime !== null)
-        .slice(-PIT_STOP_CAPACITY)
-        .map((stop) => ({ ...stop, stallEnteredAt: null }));
+      const finished = finishedStops(stops);
       if (finished.length === 0) return;
       const next: StoredRecord = {
         subSessionId: key.subSessionId,

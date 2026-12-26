@@ -4,7 +4,6 @@ import type {
   IncidentThresholds,
   LapHistorySnapshot,
   PitStopRecord,
-  PitStopSessionKey,
   Session,
   Telemetry,
 } from '@irdashies/types';
@@ -29,14 +28,13 @@ const FRAME_JUMP_TOLERANCE = 150;
 const SEEK_TIMEOUT_MS = 5000;
 /** Minimum wall-clock interval between channel publishes (ms). */
 const PUBLISH_INTERVAL_MS = 500;
-const INCIDENT_CHECKPOINT_INTERVAL_MS = 1000;
 
 interface RebuildProgress {
   thresholds?: IncidentThresholds;
   incidents: Incident[];
   byCar: Map<number, Incident[]>;
   lapSnapshots: Map<number, LapHistorySnapshot>;
-  pitStops: Map<string, PitStopRecord[]>;
+  pitStops: Map<number, PitStopRecord[]>;
 }
 
 type RebuildState =
@@ -51,7 +49,7 @@ type RebuildState =
     }
   | {
       kind: 'interrupted';
-      retry?: 'finish' | 'cancel';
+      retry?: 'finish';
       sessionNums: number[];
       currentSessionIdx: number;
       progress: RebuildProgress;
@@ -85,12 +83,7 @@ export class ReplayRebuildRuntime {
   // Frame callbacks cannot await completion. Keep the outcome for shutdown
   // without turning an interactive retry into an unhandled rejection.
   private finishing?: Promise<Error | undefined>;
-  private checkpointSubSessionId = '';
-  private pendingIncidentSaves: Incident[] = [];
-  private incidentSaveTimer: ReturnType<typeof setTimeout> | null = null;
-  private incidentSaveChain: Promise<void> = Promise.resolve();
-  private incidentSaveError: unknown = null;
-
+  private eventId = '';
   private sweepLapProc: LapHistoryProcessor | null = null;
   private sweepPitProc: PitStopProcessor | null = null;
   private sweepIncidentProc: IncidentProcessor | null = null;
@@ -99,17 +92,17 @@ export class ReplayRebuildRuntime {
     private readonly bus: ChannelBus,
     private readonly getSimulator: () => ActiveSimulator | undefined,
     private readonly getSourceBridge: () => IrSdkSourceBridge | undefined,
-    private readonly mergeIncidents: (
+    private readonly replaceIncidents: (
       subSessionId: string,
       incidents: readonly Incident[]
     ) => Promise<void>,
-    private readonly mergeLaps: (
+    private readonly replaceLaps: (
       id: string,
-      snapshot: LapHistorySnapshot
+      snapshots: ReadonlyMap<number, LapHistorySnapshot>
     ) => Promise<void>,
-    private readonly mergeStops: (
-      key: PitStopSessionKey,
-      stops: readonly PitStopRecord[]
+    private readonly replaceStops: (
+      id: number,
+      sessions: ReadonlyMap<number, readonly PitStopRecord[]>
     ) => Promise<void>,
     private readonly onRebuildComplete: (
       record: ReplayRebuildRecord
@@ -129,11 +122,8 @@ export class ReplayRebuildRuntime {
   }
 
   onArchiveRemoval(id: string): void {
-    if (id !== this.checkpointSubSessionId) return;
-    // Invalidate even checkpoints queued behind an earlier asynchronous save.
-    // A writer already in storage will finish before the file is removed.
-    this.pendingIncidentSaves = [];
-    this.incidentSaveError = null;
+    if (id !== this.eventId) return;
+    this.eventId = '';
     this.completed = undefined;
     if (this.state.kind !== 'writing') this.reset();
   }
@@ -150,7 +140,6 @@ export class ReplayRebuildRuntime {
       this.state.kind === 'interrupted' ||
       this.state.kind === 'preparing'
     ) {
-      void this.savePendingIncidents();
       this.reset();
     } else this.publish();
   }
@@ -290,21 +279,9 @@ export class ReplayRebuildRuntime {
     this.finishing = undefined;
     this.state = { kind: 'preparing' };
     const preparing = this.state;
-    await this.incidentSaveChain;
+    await Promise.resolve();
     if (this.state !== preparing) return;
-    if (this.pendingIncidentSaves.length) {
-      this.incidentSaveError = null;
-      await this.savePendingIncidents();
-      if (this.state !== preparing) return;
-      if (this.incidentSaveError) {
-        this.reset();
-        throw new Error('Previous checkpoint could not be saved');
-      }
-    }
-    this.checkpointSubSessionId = subSessionId;
-    this.pendingIncidentSaves = [];
-    this.incidentSaveError = null;
-
+    this.eventId = subSessionId;
     this.publish();
 
     this.captureReplay();
@@ -321,9 +298,8 @@ export class ReplayRebuildRuntime {
     this.requireIRacing();
     if (this.state.kind !== 'interrupted') return;
     const interrupted = this.state;
-    await this.incidentSaveChain;
+    await Promise.resolve();
     if (this.state !== interrupted) return;
-    this.incidentSaveError = null;
     if (interrupted.retry === 'finish') {
       this.finishing = this.finishRebuild(
         interrupted.sessionNums,
@@ -332,9 +308,7 @@ export class ReplayRebuildRuntime {
       await this.finishing;
       return;
     }
-    if (interrupted.retry === 'cancel') return this.cancel();
     this.captureReplay();
-    if (this.pendingIncidentSaves.length > 0) this.scheduleIncidentSave();
     const { sessionNums, currentSessionIdx, progress } = this.state;
     this.startSweep(sessionNums, currentSessionIdx, progress);
   }
@@ -342,30 +316,7 @@ export class ReplayRebuildRuntime {
   async cancel(): Promise<void> {
     const scan = this.state;
     if (scan.kind !== 'running' && scan.kind !== 'interrupted') return;
-    this.state = { kind: 'writing' };
-    this.publish();
-    this.restoreReplay();
-    this.incidentSaveError = null;
-    await this.savePendingIncidents();
-    if (
-      this.incidentSaveError &&
-      this.currentSession?.WeekendInfo?.SubSessionID?.toString() ===
-        this.checkpointSubSessionId
-    ) {
-      this.state = { ...scan, kind: 'interrupted', retry: 'cancel' };
-      this.publish();
-      return;
-    }
-    try {
-      if (
-        scan.progress.incidents.length &&
-        this.currentSession?.WeekendInfo?.SubSessionID?.toString() ===
-          this.checkpointSubSessionId
-      )
-        await this.onReplayContextRefresh();
-    } finally {
-      this.reset();
-    }
+    this.reset();
   }
 
   finishScan(): void {
@@ -386,18 +337,10 @@ export class ReplayRebuildRuntime {
   }
 
   async flushOnShutdown(): Promise<void> {
-    // Start and resume check state identity after awaiting checkpoints. Invalidate
-    // them before restoring playback, but let an in-flight archive write finish.
+    // Invalidate pending playback commands before restoring the bookmark.
     if (this.state.kind !== 'writing') this.state = { kind: 'idle' };
     this.restoreReplay();
     const failure = await this.finishing;
-    await this.savePendingIncidents();
-    // The checkpoint queue retains failed batches for retry. A successful
-    // retry empties it even when an earlier attempt recorded an error.
-    if (this.pendingIncidentSaves.length > 0)
-      throw new Error('Replay incidents remain unsaved at shutdown', {
-        cause: this.incidentSaveError,
-      });
     if (failure !== undefined) throw failure;
   }
 
@@ -512,8 +455,11 @@ export class ReplayRebuildRuntime {
       pitSnapshot.subSessionId !== null &&
       pitSnapshot.sessionNum !== null
     ) {
-      const key = `${pitSnapshot.subSessionId}:${pitSnapshot.sessionNum}`;
-      st.progress.pitStops.set(key, [...pitSnapshot.stops]);
+      if (
+        String(pitSnapshot.subSessionId) === this.eventId &&
+        pitSnapshot.sessionNum === targetSession
+      )
+        st.progress.pitStops.set(targetSession, [...pitSnapshot.stops]);
     }
 
     logger.info(`[ReplayRebuild] Sweep done session ${targetSession}`);
@@ -546,46 +492,6 @@ export class ReplayRebuildRuntime {
     progress.byCar.set(incident.carIdx, car);
     progress.incidents.push(incident);
     this.bus.publish('replay.rebuild.incident', incident);
-    this.pendingIncidentSaves.push(incident);
-    this.scheduleIncidentSave();
-  }
-
-  private scheduleIncidentSave(): void {
-    if (this.incidentSaveTimer !== null) return;
-    this.incidentSaveTimer = setTimeout(() => {
-      this.incidentSaveTimer = null;
-      void this.savePendingIncidents();
-    }, INCIDENT_CHECKPOINT_INTERVAL_MS);
-  }
-
-  private async savePendingIncidents(): Promise<void> {
-    if (this.incidentSaveTimer !== null) {
-      clearTimeout(this.incidentSaveTimer);
-      this.incidentSaveTimer = null;
-    }
-    const incidents = this.pendingIncidentSaves.splice(0);
-    if (incidents.length === 0) {
-      await this.incidentSaveChain;
-      return;
-    }
-    const eventId = this.checkpointSubSessionId;
-    const queue = this.pendingIncidentSaves;
-    this.incidentSaveChain = this.incidentSaveChain.then(async () => {
-      if (queue !== this.pendingIncidentSaves) return;
-      try {
-        await this.mergeIncidents(eventId, incidents);
-      } catch (err) {
-        if (queue !== this.pendingIncidentSaves) return;
-        this.pendingIncidentSaves.unshift(...incidents);
-        this.incidentSaveError = err;
-        logger.error(
-          '[ReplayRebuild] Failed to save incident checkpoint:',
-          err
-        );
-        this.interrupt('checkpoint');
-      }
-    });
-    await this.incidentSaveChain;
   }
 
   private async finishRebuild(
@@ -595,43 +501,17 @@ export class ReplayRebuildRuntime {
     this.state = { kind: 'writing' };
     this.publish();
 
-    const subSessionId = this.checkpointSubSessionId;
-    const queue = this.pendingIncidentSaves;
+    const subSessionId = this.eventId;
+
     logger.info(`[ReplayRebuild] Writing results for ${subSessionId}`);
 
     try {
-      await this.savePendingIncidents();
-      if (queue !== this.pendingIncidentSaves) return;
-      if (this.incidentSaveError) {
-        throw new Error('Failed to save incident checkpoint', {
-          cause: this.incidentSaveError,
-        });
-      }
-      await this.mergeIncidents(subSessionId, progress.incidents);
-      if (queue !== this.pendingIncidentSaves) return;
-
-      for (const lapSnapshot of progress.lapSnapshots.values()) {
-        await this.mergeLaps(subSessionId, lapSnapshot);
-        if (queue !== this.pendingIncidentSaves) return;
-      }
-
-      for (const [key, stops] of progress.pitStops) {
-        const colonIdx = key.indexOf(':');
-        if (colonIdx < 0) continue;
-        const subNum = parseInt(key.slice(0, colonIdx), 10);
-        const sessionNum = parseInt(key.slice(colonIdx + 1), 10);
-        if (!isNaN(subNum) && !isNaN(sessionNum)) {
-          const pitKey: PitStopSessionKey = {
-            subSessionId: subNum,
-            sessionNum,
-          };
-          if (String(subNum) !== subSessionId)
-            throw new Error('Pit archive event mismatch');
-          await this.mergeStops(pitKey, stops);
-          if (queue !== this.pendingIncidentSaves) return;
-        }
-      }
-
+      await this.replaceStops(Number(subSessionId), progress.pitStops);
+      if (subSessionId !== this.eventId) return;
+      await this.replaceLaps(subSessionId, progress.lapSnapshots);
+      if (subSessionId !== this.eventId) return;
+      await this.replaceIncidents(subSessionId, progress.incidents);
+      if (subSessionId !== this.eventId) return;
       let lapsTotal = 0;
       for (const snap of progress.lapSnapshots.values()) {
         lapsTotal += snap.count.reduce((a, b) => a + b, 0);
@@ -649,9 +529,9 @@ export class ReplayRebuildRuntime {
         }),
       };
       await this.onRebuildComplete(record);
-      if (queue !== this.pendingIncidentSaves) return;
+      if (subSessionId !== this.eventId) return;
       await this.onReplayContextRefresh();
-      if (queue !== this.pendingIncidentSaves) return;
+      if (subSessionId !== this.eventId) return;
       this.state = { kind: 'idle' };
       if (
         this.currentSession?.WeekendInfo?.SubSessionID?.toString() ===
@@ -665,7 +545,7 @@ export class ReplayRebuildRuntime {
         };
       this.publish();
     } catch (err) {
-      if (queue !== this.pendingIncidentSaves) return;
+      if (subSessionId !== this.eventId) return;
       logger.error('[ReplayRebuild] Failed to write results:', err);
       this.state =
         this.currentSession?.WeekendInfo?.SubSessionID?.toString() ===
@@ -683,14 +563,12 @@ export class ReplayRebuildRuntime {
         ? err
         : new Error('Failed to persist replay results', { cause: err });
     } finally {
-      if (queue !== this.pendingIncidentSaves) this.reset();
+      if (subSessionId !== this.eventId) this.reset();
       else this.restoreReplay();
     }
   }
 
-  private interrupt(
-    reason: 'missingSession' | 'scrub' | 'capacity' | 'checkpoint'
-  ): void {
+  private interrupt(reason: 'missingSession' | 'scrub' | 'capacity'): void {
     if (this.state.kind !== 'running') return;
     const { sessionNums, currentSessionIdx, progress } = this.state;
     logger.info(`[ReplayRebuild] Interrupted: ${reason}`);
@@ -703,17 +581,13 @@ export class ReplayRebuildRuntime {
       currentSessionIdx,
       progress,
     };
-    if (this.incidentSaveError === null) void this.savePendingIncidents();
+
     this.publish();
     this.restoreReplay();
   }
 
   private reset(): void {
     this.finishing = undefined;
-    if (this.incidentSaveTimer !== null) {
-      clearTimeout(this.incidentSaveTimer);
-      this.incidentSaveTimer = null;
-    }
     this.sweepLapProc = null;
     this.sweepPitProc = null;
     this.sweepIncidentProc = null;

@@ -158,55 +158,16 @@ describe('incidentStorage', () => {
     expect(onDisk[0].id).toBe('1');
   });
 
-  it('creates and updates an event log with only missing incidents', async () => {
-    const { appendIncident, mergeIncidents, loadIncidents } =
-      await import('./incidentStorage');
-    await mergeIncidents(
-      'replay123',
-      [{ ...makeIncident('old'), sessionTime: 10 }],
-      tmpDir
-    );
-    await appendIncident(
-      'replay123',
-      { ...makeIncident('other-session'), sessionNum: 1 },
-      tmpDir
-    );
-    await mergeIncidents(
-      'replay123',
-      [
-        { ...makeIncident('same-event'), sessionTime: 10.2 },
-        { ...makeIncident('new'), sessionTime: 20 },
-      ],
-      tmpDir
-    );
-
-    expect((await loadIncidents('replay123', tmpDir)).map((i) => i.id)).toEqual(
-      ['old', 'other-session', 'new']
-    );
-    expect(
-      (
-        JSON.parse(
-          fs.readFileSync(path.join(tmpDir, 'incidents-replay123.json'), 'utf8')
-        ) as Incident[]
-      ).map((i) => i.id)
-    ).toEqual(['old', 'other-session', 'new']);
-
-    await mergeIncidents('replay123', [], tmpDir);
-    expect((await loadIncidents('replay123', tmpDir)).map((i) => i.id)).toEqual(
-      ['old', 'other-session', 'new']
-    );
-  });
-
-  it('reports a failed merge instead of treating it as a completed scan', async () => {
-    const { mergeIncidents } = await import('./incidentStorage');
+  it('reports a failed replacement instead of treating it as a completed scan', async () => {
+    const { replaceIncidents } = await import('./incidentStorage');
     const blockedDir = path.join(tmpDir, 'blocked');
     fs.writeFileSync(blockedDir, 'file');
     const warn = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
     const error = vi.spyOn(logger, 'error').mockImplementation(() => undefined);
 
     await expect(
-      mergeIncidents('replay123', [makeIncident('new')], blockedDir)
-    ).rejects.toThrow('Failed to persist merged incidents');
+      replaceIncidents('replay123', [makeIncident('new')], blockedDir)
+    ).rejects.toThrow('Failed to persist rebuilt incidents');
 
     warn.mockRestore();
     error.mockRestore();
@@ -427,224 +388,20 @@ describe('incidentStorage', () => {
   });
 });
 
-it('rejects additions at capacity and refuses corrupt files even with a warm cache', async () => {
-  const { mergeIncidents, loadIncidents } = await import('./incidentStorage');
-  const { MAX_INCIDENTS_PER_SESSION } = await import('../eventHistory');
-  const file = path.join(tmpDir, 'incidents-123.json');
-  const before = JSON.stringify(
-    Array.from({ length: MAX_INCIDENTS_PER_SESSION }, (_, i) => ({
-      ...makeIncident(String(i)),
-      sessionTime: 10 + i * 5,
-    }))
-  );
-  fs.writeFileSync(file, before);
-  await loadIncidents('123', tmpDir);
-  await expect(
-    mergeIncidents('123', [makeIncident('new')], tmpDir)
-  ).rejects.toThrow();
-  expect(fs.readFileSync(file, 'utf8')).toBe(before);
-  fs.writeFileSync(file, '[null]');
-  await expect(mergeIncidents('123', [], tmpDir)).rejects.toThrow();
-  expect(fs.readFileSync(file, 'utf8')).toBe('[null]');
-});
-
-it('serializes overlapping rebuild checkpoints without losing either addition', async () => {
-  const { mergeIncidents, loadIncidents, __resetForTests } =
-    await import('./incidentStorage');
-  await Promise.all(
-    [10, 20, 30].map((sessionTime) =>
-      mergeIncidents(
-        '123',
-        [{ ...makeIncident(String(sessionTime)), sessionTime }],
-        tmpDir
-      )
-    )
-  );
-  __resetForTests();
+it('replaces pending and stored incidents, including an empty scan', async () => {
+  const {
+    appendIncident,
+    replaceIncidents,
+    loadIncidents,
+    flushIncidentsOnShutdown,
+  } = await import('./incidentStorage');
+  await appendIncident('123', makeIncident('old'), tmpDir);
+  const fresh = makeIncident('new');
+  await replaceIncidents('123', [fresh], tmpDir);
+  expect(await loadIncidents('123', tmpDir)).toEqual([fresh]);
+  await replaceIncidents('123', [], tmpDir);
+  await flushIncidentsOnShutdown();
   expect(
-    (await loadIncidents('123', tmpDir)).map((item) => item.sessionTime)
-  ).toEqual([10, 20, 30]);
-});
-
-it('keeps distinct off-tracks at the minimum cooldown across rescans', async () => {
-  const { mergeIncidents, loadIncidents } = await import('./incidentStorage');
-  const events = [100.1, 101.1, 102.4].map((sessionTime) => ({
-    ...makeIncident(String(sessionTime)),
-    type: IncidentType.OffTrack,
-    sessionTime,
-  }));
-  await mergeIncidents('123', events.slice(0, 1), tmpDir);
-  await mergeIncidents('123', events, tmpDir);
-  await mergeIncidents('123', events, tmpDir);
-  expect(await loadIncidents('123', tmpDir)).toEqual(events);
-});
-
-it('rejects overflow from pending live appends before rewriting the archive', async () => {
-  const { appendIncident, mergeIncidents } = await import('./incidentStorage');
-  const { MAX_INCIDENTS_PER_SESSION } = await import('../eventHistory');
-  const file = path.join(tmpDir, 'incidents-123.json');
-  const before = JSON.stringify(
-    Array.from({ length: MAX_INCIDENTS_PER_SESSION }, (_, i) => ({
-      ...makeIncident(String(i)),
-      sessionTime: i,
-    }))
-  );
-  fs.writeFileSync(file, before);
-  await appendIncident('123', makeIncident('live'), tmpDir);
-  await expect(mergeIncidents('123', [], tmpDir)).rejects.toThrow();
-  expect(fs.readFileSync(file, 'utf8')).toBe(before);
-});
-
-it('orders a clear after an overlapping atomic rebuild write', async () => {
-  const { mergeIncidents, clearIncidents, loadIncidents } =
-    await import('./incidentStorage');
-  const atomic = await import('./atomicFile');
-  const write = atomic.writeFileAtomically;
-  const started = Promise.withResolvers<undefined>();
-  const release = Promise.withResolvers<undefined>();
-  const spy = vi
-    .spyOn(atomic, 'writeFileAtomically')
-    .mockImplementationOnce(async (file, payload) => {
-      started.resolve(undefined);
-      await release.promise;
-      await write(file, payload);
-    });
-  try {
-    const merging = mergeIncidents('123', [makeIncident('old')], tmpDir);
-    await started.promise;
-    const clearing = clearIncidents('123', tmpDir);
-    await new Promise((resolve) => setImmediate(resolve));
-    release.resolve(undefined);
-    await Promise.all([merging, clearing]);
-    expect(fs.existsSync(path.join(tmpDir, 'incidents-123.json'))).toBe(false);
-    expect(await loadIncidents('123', tmpDir)).toEqual([]);
-  } finally {
-    spy.mockRestore();
-  }
-});
-
-it('notifies a rebuild before retention deletes its event', async () => {
-  const { onIncidentArchiveRemoval, pruneOldSessions } =
-    await import('./incidentStorage');
-  const removed = vi.fn();
-  const off = onIncidentArchiveRemoval(removed);
-  try {
-    for (let id = 1; id <= 6; id++) {
-      const file = path.join(tmpDir, 'incidents-' + id + '.json');
-      fs.writeFileSync(file, '[]');
-      fs.utimesSync(file, id, id);
-    }
-    await pruneOldSessions(5, tmpDir);
-    expect(removed).toHaveBeenCalledExactlyOnceWith('1');
-  } finally {
-    off();
-  }
-});
-
-it('persists live incidents before a stalled rebuild and drains later appends too', async (): Promise<void> => {
-  const { flushReplayArchives } = await import('../shutdownCoordinator');
-  const { appendIncident, flushIncidentsOnShutdown } =
-    await import('./incidentStorage');
-  const rebuild = Promise.withResolvers<undefined>();
-  const file = path.join(tmpDir, 'incidents-123.json');
-  const first = makeIncident('first');
-  const second = makeIncident('second');
-  await appendIncident('123', first, tmpDir);
-  const drain = vi.fn(flushIncidentsOnShutdown);
-  const shutdown = flushReplayArchives(rebuild.promise, [drain]);
-  try {
-    expect(drain).toHaveBeenCalledOnce();
-    await drain.mock.results[0].value;
-    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual([first]);
-    await appendIncident('123', second, tmpDir);
-  } finally {
-    rebuild.resolve(undefined);
-    await shutdown;
-  }
-  expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual([first, second]);
-});
-
-it('waits for an in-flight shutdown snapshot before reading and replacing the incident archive', async (): Promise<void> => {
-  const { appendIncident, flushIncidentsOnShutdown, mergeIncidents } =
-    await import('./incidentStorage');
-  const { flushReplayArchives } = await import('../shutdownCoordinator');
-  const atomic = await import('./atomicFile');
-  const archive = await import('./rebuildArchive');
-  const write = atomic.writeFileAtomically;
-  const live = makeIncident('live');
-  const rebuilt = { ...makeIncident('rebuilt'), sessionTime: 60 };
-  await appendIncident('123', live, tmpDir);
-  const release = Promise.withResolvers<undefined>();
-  const started = Promise.withResolvers<undefined>();
-  const read = vi.spyOn(archive, 'readForRebuild');
-  const snapshot = vi
-    .spyOn(atomic, 'writeFileAtomically')
-    .mockImplementationOnce(async (file, payload): Promise<void> => {
-      started.resolve(undefined);
-      await release.promise;
-      await write(file, payload);
-    });
-  const rebuild = started.promise.then((): Promise<void> =>
-    mergeIncidents('123', [rebuilt], tmpDir)
-  );
-  const shutdown = flushReplayArchives(rebuild, [flushIncidentsOnShutdown]);
-  try {
-    await started.promise;
-    // Let the merge reach the writer barrier while the old rename is blocked.
-    await new Promise<void>((resolve): void => {
-      setImmediate(resolve);
-    });
-    expect(read).not.toHaveBeenCalled();
-    release.resolve(undefined);
-    await shutdown;
-    expect(read).toHaveBeenCalledOnce();
-    const file = path.join(tmpDir, 'incidents-123.json');
-    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual([live, rebuilt]);
-  } finally {
-    release.resolve(undefined);
-    snapshot.mockRestore();
-    read.mockRestore();
-  }
-});
-
-it('skips the stale incident cache when shutdown starts during a rebuild rename', async (): Promise<void> => {
-  const { appendIncident, flushIncidentsOnShutdown, mergeIncidents } =
-    await import('./incidentStorage');
-  const { flushReplayArchives } = await import('../shutdownCoordinator');
-  const archive = await import('./rebuildArchive');
-  const write = archive.writeRebuild;
-  const live = makeIncident('live');
-  const rebuilt = { ...makeIncident('rebuilt'), sessionTime: 60 };
-  await appendIncident('123', live, tmpDir);
-  const renamed = Promise.withResolvers<undefined>();
-  const release = Promise.withResolvers<undefined>();
-  const spy = vi
-    .spyOn(archive, 'writeRebuild')
-    .mockImplementationOnce(async (file, data): Promise<void> => {
-      await write(file, data);
-      renamed.resolve(undefined);
-      await release.promise;
-    });
-  const file = path.join(tmpDir, 'incidents-123.json');
-  const merging = mergeIncidents('123', [rebuilt], tmpDir);
-  try {
-    await renamed.promise;
-    // The file has both incidents but the paused writer still sees only live.
-    const drain = vi.fn(flushIncidentsOnShutdown);
-    const shutdown = flushReplayArchives(merging, [drain]);
-    try {
-      await drain.mock.results[0].value;
-      expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual([
-        live,
-        rebuilt,
-      ]);
-    } finally {
-      release.resolve(undefined);
-      await shutdown;
-    }
-    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual([live, rebuilt]);
-  } finally {
-    release.resolve(undefined);
-    spy.mockRestore();
-  }
+    JSON.parse(fs.readFileSync(path.join(tmpDir, 'incidents-123.json'), 'utf8'))
+  ).toEqual([]);
 });

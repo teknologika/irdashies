@@ -99,7 +99,7 @@ import {
   flushIncidentsOnShutdown,
   appendIncident,
   onIncidentArchiveRemoval,
-  mergeIncidents,
+  replaceIncidents,
   listArchivedIncidentSessions,
 } from './app/storage/incidentStorage';
 import {
@@ -115,7 +115,7 @@ import {
   flushLapHistoryOnShutdown,
   listArchivedLapHistorySessions,
   loadArchivedLapHistory,
-  mergeLapHistory,
+  replaceLapHistory,
   loadLapHistory,
   pruneOldSessions as pruneOldLapHistorySessions,
   rehydrateLapHistory,
@@ -593,9 +593,9 @@ void app.whenReady().then(async () => {
     channelBus,
     getActiveSimulator,
     () => getCurrentBridge(),
-    mergeIncidents,
-    mergeLapHistory,
-    (key, stops) => getPitStopHistoryStore().merge(key, stops),
+    replaceIncidents,
+    replaceLapHistory,
+    (id, sessions) => getPitStopHistoryStore().replaceEvent(id, sessions),
     async (record) => {
       await saveRebuildRecord(record);
     },
@@ -847,7 +847,7 @@ const handleBeforeQuit = createBeforeQuitHandler({
       personalBestDatabase?.flush(),
       flushDriverTagSettings(),
       drainLeagueSaves().then(flushLeagueSettings),
-      // All three merges pause their writer and await in-flight writes
+      // All three archive replacements pause their writer and await in-flight writes
       // before replacing an archive. Explicit flushes respect that pause.
       flushReplayArchives(rebuild, [
         flushIncidentsOnShutdown,
