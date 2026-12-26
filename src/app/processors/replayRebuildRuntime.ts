@@ -206,13 +206,9 @@ export class ReplayRebuildRuntime {
         Math.abs(sessionTime - targetTime) <= 5 ||
         (fromFrame !== null &&
           Math.abs(replayFrame - fromFrame) > FRAME_JUMP_TOLERANCE);
-      // The SDK can repeat the paused final frame before applying the search.
-      // Even a short session can put that stale sample within the time tolerance.
-      const repeatedEnd =
-        atTapeEnd && replayFrame === fromFrame && replayFrame > 0;
-      // A small advance into the last frame can precede the search too,
-      // even if that frame belongs to another selected phase.
-      if (repeatedEnd || !arrived) return;
+      // The SDK can repeat the pre-search sample even within the time
+      // tolerance. Only frame zero is already at the start of the clip.
+      if (!arrived || (replayFrame === fromFrame && replayFrame > 0)) return;
       if (sessionNum !== targetSession) {
         // Clips can start in a later phase than SessionInfo lists.
         const idx = st.sessionNums.indexOf(

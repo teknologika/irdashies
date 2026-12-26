@@ -855,3 +855,18 @@ it.each(['lmu', undefined] as const)(
     expect(complete).not.toHaveBeenCalled();
   }
 );
+
+it('waits for the seek when an early frame repeats before frame zero', async (): Promise<void> => {
+  const { runtime } = scanHarness();
+  const early = frame(60, 1);
+  runtime.onFrame(early);
+  await runtime.start([0]);
+  runtime.onFrame(early);
+  expect(runtime.getSnapshot().status).toMatchObject({ canFinishScan: false });
+  runtime.onFrame(frame(0, 0));
+  expect(runtime.getSnapshot().status).toMatchObject({
+    kind: 'sweeping',
+    canFinishScan: true,
+  });
+  await runtime.cancel();
+});
