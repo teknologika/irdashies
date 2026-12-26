@@ -14,6 +14,7 @@ interface SessionHistoryOptions<T> {
   debounceMs: number;
   sanitize(value: unknown): T[] | null;
   sameSession(a: T, b: T): boolean;
+  reconcileLive?(archive: T, live: T): T;
 }
 
 export function createSessionHistoryStore<T>({
@@ -25,12 +26,22 @@ export function createSessionHistoryStore<T>({
   debounceMs,
   sanitize,
   sameSession,
+  reconcileLive,
 }: SessionHistoryOptions<T>) {
-  function serializeRebuildHistory(sessions: T[]) {
+  function serializeRebuildHistory(sessions: T[]): string {
     const payload = JSON.stringify({ version, sessions });
     if (sessions.length > maxSessions || Buffer.byteLength(payload) > maxBytes)
       throw new Error('Session history full');
     return payload;
+  }
+
+  function validateRebuild(sessions: T[]): T[] {
+    const checked = sanitize({ version, sessions });
+    if (checked === null || checked.length !== sessions.length)
+      throw new Error('Invalid merged history');
+    // Normalization can restore omitted fields such as stallEnteredAt.
+    serializeRebuildHistory(checked);
+    return checked;
   }
 
   const fileName = path.basename(filePath);
@@ -82,16 +93,68 @@ export function createSessionHistoryStore<T>({
       if (!readable) loaded = undefined;
       return readable;
     }));
+  function combineLive(
+    archive: T[],
+    before: T[],
+    combine: (saved: T, live: T) => T
+  ): T[] {
+    const newer = records.filter((item) => !before.includes(item));
+    const rows = newer.map((live) => {
+      const saved = archive.find((row) => sameSession(row, live));
+      return saved === undefined ? live : combine(saved, live);
+    });
+    for (const row of archive) {
+      if (newer.some((live) => sameSession(row, live))) continue;
+      // Only save() can age out an existing session. A newly scanned row
+      // must fit without displacing any session retained by live recording.
+      const existed = before.some((old) => sameSession(row, old));
+      if (!existed || records.some((live) => sameSession(row, live)))
+        rows.push(row);
+    }
+    serializeRebuildHistory(rows);
+    return rows;
+  }
+
+  // Keep the committed baseline until the queued write succeeds. Failed
+  // reconciliation restores that baseline so later saves can still flush.
+  let reconcilePending: (() => T[]) | undefined;
+  function queueReconciliation(
+    archive: T[],
+    before: T[],
+    combine: (saved: T, live: T) => T
+  ): void {
+    let baseline = archive;
+    let seen = before;
+    reconcilePending = (): T[] => {
+      if (records === seen) return baseline;
+      try {
+        const combined = combineLive(baseline, seen, combine);
+        records = validateRebuild(combined);
+        baseline = combined;
+      } catch (error) {
+        records = validateRebuild(baseline);
+        throw error;
+      } finally {
+        seen = records;
+      }
+      return baseline;
+    };
+    reconcilePending();
+  }
+
   const writer = createDebouncedWrite(
     debounceMs,
     async () => {
       if (!(await load()))
         throw new Error('Existing session history could not be read');
       await fsp.mkdir(path.dirname(filePath), { recursive: true });
+      const disk = reconcilePending?.() ?? records;
+      const writing = records;
       await writeFileAtomically(
         filePath,
-        JSON.stringify({ version, sessions: records })
+        JSON.stringify({ version, sessions: disk })
       );
+      if (records === writing) reconcilePending = undefined;
     },
     (error) =>
       logger.warn(
@@ -124,35 +187,30 @@ export function createSessionHistoryStore<T>({
           const payload = serializeRebuildHistory(next);
           if (writer.isDirty())
             throw new Error('Session history changed during rebuild');
-          const validated = sanitize({ version, sessions: next });
-          if (!validated || validated.length !== next.length)
-            throw new Error('Invalid merged history');
-          // Sanitising can restore omitted fields such as stallEnteredAt.
-          // The next live save serializes this view, so it must fit too.
-          serializeRebuildHistory(validated);
+          const validated = validateRebuild(next);
           const before = records;
           await fsp.mkdir(path.dirname(filePath), { recursive: true });
           await writeFileAtomically(filePath, payload);
-          if (writer.isDirty()) {
-            // Keep newer live sessions queued during the atomic write.
-            const newer = records.filter((item) => !before.includes(item));
-            const combined = [
-              ...newer,
-              ...validated.filter(
-                (row) => !newer.some((item) => sameSession(item, row))
-              ),
-            ].slice(0, maxSessions);
-            // Reapply the additions to same-session saves queued during I/O.
-            // The callback may mutate its input, so detach the memory view.
-            const updated =
-              merge({ version, sessions: structuredClone(combined) }) ??
-              combined;
-            // Both snapshots can fit separately but exceed the byte limit together.
-            // Check before replacing records so resume() can flush the queued live
-            // save unchanged if the rebuild additions no longer fit.
-            serializeRebuildHistory(updated);
-            records = updated;
-          } else records = validated;
+          if (!writer.isDirty()) {
+            records = validated;
+            return;
+          }
+          // A partial live session needs the whole committed row, including
+          // visits the scan never saw. Never trim another session to fit.
+          if (reconcileLive !== undefined) {
+            queueReconciliation(next, before, reconcileLive);
+            return;
+          }
+          const combined = combineLive(
+            validated,
+            before,
+            (_saved, live) => live
+          );
+          // The callback may mutate its input, so detach the memory view.
+          const updated =
+            merge({ version, sessions: structuredClone(combined) }) ?? combined;
+          serializeRebuildHistory(updated);
+          records = updated;
         } finally {
           writer.resume();
         }

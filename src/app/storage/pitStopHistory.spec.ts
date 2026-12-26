@@ -323,3 +323,133 @@ it('retains a rebuilt stop when a live save arrives during the atomic write', as
     { ...added, id: 2 },
   ]);
 });
+
+it('retains omitted visits, tyre history and other sessions across a partial live save and rescan', async (): Promise<void> => {
+  const atomic = await import('./atomicFile');
+  const write = atomic.writeFileAtomically;
+  const store = createPitStopHistoryStore(file);
+  const other = { ...key, sessionNum: 1 };
+  const tyres = { 3: { count: 1, all: [0], changes: [0], lastExit: 0 } };
+  const first = stop();
+  const omitted = stop({ id: 2, entryTime: 1100, exitTime: 1150 });
+  const added = stop({ entryTime: 1300, exitTime: 1350 });
+  const updated = { ...first, driverNameIn: 'live' };
+  const fresh = stop({ id: 2, entryTime: 1400, exitTime: 1450 });
+  store.save(other, { stops: [first] });
+  store.save(key, {
+    stops: [
+      {
+        ...first,
+        completionUnknown: true,
+        interrupted: true,
+        endedWithSession: true,
+      },
+      omitted,
+    ],
+    tyres,
+  });
+  await store.flush();
+  vi.spyOn(atomic, 'writeFileAtomically').mockImplementationOnce(
+    async (path, payload): Promise<void> => {
+      store.save(key, { stops: [updated, fresh] });
+      await write(path, payload);
+    }
+  );
+  await store.merge(key, [first, added]);
+  await store.flush();
+  await store.merge(key, [first, added]);
+  const reopened = createPitStopHistoryStore(file);
+  expect(await reopened.load()).toBe(true);
+  expect(reopened.get(other)?.stops).toEqual([first]);
+  expect(reopened.get(key)?.stops).toEqual([
+    updated,
+    omitted,
+    { ...added, id: 3 },
+    { ...fresh, id: 4 },
+  ]);
+  expect(reopened.get(key)?.tyres).toEqual(tyres);
+});
+
+it('keeps unknown fields on disk and restores stallEnteredAt during a concurrent save', async (): Promise<void> => {
+  const atomic = await import('./atomicFile');
+  const write = atomic.writeFileAtomically;
+  const old = { ...stop(), stallEnteredAt: undefined, extra: 'saved' };
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      version: 2,
+      sessions: [{ ...key, savedAt: 1, stops: [old] }],
+    })
+  );
+  const store = createPitStopHistoryStore(file);
+  vi.spyOn(atomic, 'writeFileAtomically').mockImplementationOnce(
+    async (target, payload): Promise<void> => {
+      store.save({ ...key, sessionNum: 4 }, { stops: [stop()] });
+      await write(target, payload);
+    }
+  );
+  await store.merge(key, [stop({ entryTime: 1200, exitTime: 1290 })]);
+  await store.flush();
+  expect(store.get(key)?.stops[0].stallEnteredAt).toBeNull();
+  expect(fs.readFileSync(file, 'utf8')).toContain('"extra":"saved"');
+});
+
+it('allows live retention to advance while a rebuild adds no evictions', async (): Promise<void> => {
+  const atomic = await import('./atomicFile');
+  const write = atomic.writeFileAtomically;
+  let clock = 0;
+  const store = createPitStopHistoryStore(file, (): number => ++clock);
+  const session = (sessionNum: number): typeof key => ({ ...key, sessionNum });
+  const limit = MAX_PIT_STOP_HISTORY_SESSIONS;
+  for (let i = 0; i < limit; i++) store.save(session(i), { stops: [stop()] });
+  await store.flush();
+  vi.spyOn(atomic, 'writeFileAtomically').mockImplementationOnce(
+    async (target, payload): Promise<void> => {
+      store.save(session(limit), { stops: [stop()] });
+      await write(target, payload);
+    }
+  );
+  await store.merge(session(1), [stop({ entryTime: 1200, exitTime: 1260 })]);
+  await store.flush();
+  const reopened = createPitStopHistoryStore(file);
+  await reopened.load();
+  expect(reopened.get(session(0))).toBeNull();
+  expect(reopened.get(session(1))?.stops).toHaveLength(2);
+  for (let i = 2; i <= limit; i++)
+    expect(reopened.get(session(i))?.stops).toEqual([stop()]);
+});
+
+it('keeps the committed visits and allows later writes after a capacity conflict', async (): Promise<void> => {
+  const { PIT_STOP_CAPACITY } = await import('@irdashies/types');
+  const atomic = await import('./atomicFile');
+  const write = atomic.writeFileAtomically;
+  const store = createPitStopHistoryStore(file);
+  const visits = Array.from(
+    { length: PIT_STOP_CAPACITY - 1 },
+    (_, index): PitStopRecord =>
+      stop({
+        id: index + 1,
+        entryTime: index * 100,
+        exitTime: index * 100 + 60,
+      })
+  );
+  store.save(key, { stops: visits });
+  await store.flush();
+  vi.spyOn(atomic, 'writeFileAtomically').mockImplementationOnce(
+    async (target, payload): Promise<void> => {
+      store.save(key, { stops: [stop({ carIdx: 7 })] });
+      await write(target, payload);
+    }
+  );
+  const added = stop({ carIdx: 8 });
+  await expect(store.merge(key, [added])).rejects.toThrow('Pit history full');
+  const other = { ...key, sessionNum: 4 };
+  store.save(other, { stops: [stop()] });
+  await store.flush();
+  const reopened = createPitStopHistoryStore(file);
+  await reopened.load();
+  expect(reopened.get(other)?.stops).toEqual([stop()]);
+  const saved = reopened.get(key)?.stops;
+  expect(saved?.filter((visit) => visit.carIdx === 3)).toEqual(visits);
+  expect(saved).toContainEqual({ ...added, id: PIT_STOP_CAPACITY });
+});

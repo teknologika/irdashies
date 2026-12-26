@@ -181,6 +181,53 @@ const sanitizeRecord = (
 const sameKey = (a: PitStopSessionKey, b: PitStopSessionKey) =>
   a.subSessionId === b.subSessionId && a.sessionNum === b.sessionNum;
 
+function sameVisit(a: PitStopRecord, b: PitStopRecord): boolean {
+  return (
+    a.carIdx === b.carIdx &&
+    a.exitTime !== null &&
+    b.exitTime !== null &&
+    a.entryTime <= b.exitTime &&
+    b.entryTime <= a.exitTime
+  );
+}
+
+function reconcileLive(
+  archive: StoredRecord,
+  live: StoredRecord
+): StoredRecord {
+  const stops = [...archive.stops];
+  let id = stops.reduce((max, item) => Math.max(max, item.id), 0);
+  for (const visit of live.stops) {
+    const index = stops.findIndex((old) => sameVisit(old, visit));
+    if (index >= 0) {
+      // The live recorder owns corrections, but its IDs can restart at one.
+      const old = stops[index];
+      stops[index] = {
+        ...old,
+        ...visit,
+        id: old.id,
+        interrupted: visit.interrupted,
+        endedWithSession: visit.endedWithSession,
+        completionUnknown: visit.completionUnknown,
+      };
+    } else {
+      if (stops.length >= PIT_STOP_CAPACITY)
+        throw new Error('Pit history full');
+      stops.push({ ...visit, id: ++id });
+    }
+  }
+  stops.sort((a, b) => a.entryTime - b.entryTime);
+  return {
+    ...archive,
+    ...live,
+    stops,
+    tyres:
+      live.tyres === undefined
+        ? archive.tyres
+        : { ...archive.tyres, ...live.tyres },
+  };
+}
+
 /** Valid records, newest first, without duplicates; null for a bad file. */
 export function sanitizePitStopHistory(value: unknown): StoredRecord[] | null {
   if (!value || typeof value !== 'object') return null;
@@ -228,6 +275,7 @@ export function createPitStopHistoryStore(
     debounceMs: WRITE_DEBOUNCE_MS,
     sanitize: sanitizePitStopHistory,
     sameSession: sameKey,
+    reconcileLive,
   });
   return {
     load: history.load,
@@ -269,16 +317,7 @@ export function createPitStopHistoryStore(
           const exit = stop.exitTime;
           if (exit === null) continue;
           // IDs are local to a scan. Match the same car's overlapping pit visit.
-          if (
-            merged.some(
-              (old) =>
-                old.carIdx === stop.carIdx &&
-                old.exitTime !== null &&
-                old.entryTime <= exit &&
-                stop.entryTime <= old.exitTime
-            )
-          )
-            continue;
+          if (merged.some((old) => sameVisit(old, stop))) continue;
           const addition = sanitizeStop({ ...stop, id: ++id }, false);
           if (!addition) throw new Error('Invalid rebuilt stop');
           if (merged.length >= PIT_STOP_CAPACITY)
