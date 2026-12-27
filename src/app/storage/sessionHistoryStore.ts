@@ -113,6 +113,8 @@ export function createSessionHistoryStore<T>({
           throw new Error('Session history full');
         await fsp.mkdir(path.dirname(filePath), { recursive: true });
         await writeFileAtomically(filePath, payload);
+        // A queued live save can write the old pit history back over the scan.
+        // If stops are missing, rescan after the pending save finishes.
         if (!writer.isDirty()) records = next;
       } finally {
         writer.resume();

@@ -192,6 +192,8 @@ export class ReplayRebuildRuntime {
       } = this.pendingSeek;
       // A clip can begin well into a session, including when already parked
       // at its first frame. Only an explicit SDK frame zero proves that start.
+      // Playback can advance before the SDK seeks. If a near-end frame passes
+      // this check and ends the scan early, pause at the start and rescan.
       const arrived =
         frame.ReplayFrameNum?.value?.[0] === 0 ||
         Math.abs(sessionTime - targetTime) <= 5 ||
@@ -310,6 +312,9 @@ export class ReplayRebuildRuntime {
     }
     this.captureReplay();
     const { sessionNums, currentSessionIdx, progress } = this.state;
+    // Resume keeps incidents from the interrupted pass. Finishing earlier
+    // can leave incidents beyond the last rebuilt lap. Rescan from the start
+    // to rebuild all three histories over the same interval.
     this.startSweep(sessionNums, currentSessionIdx, progress);
   }
 

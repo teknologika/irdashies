@@ -566,6 +566,8 @@ export async function replaceLapHistory(
       if (entry.live || entry.writer.isDirty())
         throw new Error('Lap history still being recorded');
       await writeRebuild(file, serializeLapHistory(sessions));
+      // A live seal during this write can restore older laps. If that happens,
+      // rescan the replay after recording stops.
       if (!entry.writer.isDirty()) entry.sealed = sessions;
     } finally {
       entry.writer.resume();
